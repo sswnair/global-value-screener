@@ -1,0 +1,31 @@
+"""Write data/sample from a full run's cache: the inputs of that day's screen,
+so that `value-screener run --sample` works offline.
+
+usage: python scripts/make_sample.py [--cache data/cache] [--data data]
+"""
+
+from __future__ import annotations
+
+import argparse
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
+from value_screener import pipeline  # noqa: E402
+from value_screener.screen import company_table  # noqa: E402
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cache", default="data/cache")
+    ap.add_argument("--data", default="data")
+    args = ap.parse_args()
+    data = pathlib.Path(args.data)
+    inputs = pipeline.load_cache(pathlib.Path(args.cache), data)
+    table = company_table(inputs.lines, inputs.links)
+    pipeline.save_sample(inputs, data, table)
+    print(f"sample of {inputs.as_of:%Y-%m-%d} written to {data / 'sample'}")
+
+
+if __name__ == "__main__":
+    main()

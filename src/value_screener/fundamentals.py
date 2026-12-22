@@ -1,0 +1,425 @@
+"""From reported facts to the figures a screen needs, as known on a given day.
+
+A company's facts (see xbrl.py) are turned into a snapshot on a date t:
+everything filed on or before t, the latest version of each number.
+
+Conventions
+    US companies file quarterly. Flow items (revenue, earnings, cash flow) are
+    trailing twelve months (TTM) at the latest quarter end E:
+
+        TTM(E) = YTD(E) + FY(previous year) - YTD(same quarter a year earlier)
+
+    or the fiscal year itself when E is a year end. YTD is the longest
+    period ending at E that is shorter than a year.
+    European companies and foreign companies filing a 20-F report annually,
+    so their flow items are the latest fiscal year and are up to about 14
+    months old.
+    Balance sheet items are the values at E. "Prior" figures are the same
+    items a year earlier (at E - 1 year), as the Piotroski and Beneish scores
+    compare one year with the one before.
+    Period ends are matched within ten days to allow for 52/53-week years.
+
+Derived items, each used only when the reported one is missing:
+    revenue      = gross profit + cost of revenue
+    gross profit = revenue - cost of revenue
+    total assets = current + non-current assets
+    SG&A         = selling + administrative expenses
+    EBIT         = operating income, else pre-tax income + interest expense
+    debt         = total borrowings, else non-current + current borrowings
+    FCF          = operating cash flow - capex (PP&E, plus intangibles when given)
+    shares       = reported count, else the latest count in the 15 months
+                   before E, else weighted average shares, else net income / EPS
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+
+from .xbrl import ITEMS, unit_currency
+
+TOL = 10                      # days
+YEAR = 365                    # days
+ANCHORS = ("net_income", "revenue", "cfo", "operating_income")
+EPOCH = np.datetime64("1970-01-01", "D")
+
+
+@dataclass
+class Snapshot:
+    """A company's figures as known on `as_of`."""
+    as_of: pd.Timestamp
+    period_end: pd.Timestamp | None
+    available: pd.Timestamp | None
+    currency: str | None
+    basis: str  # "TTM" or "FY"
+    current: dict = field(default_factory=dict)
+    prior: dict = field(default_factory=dict)
+    revenue_history: dict = field(default_factory=dict)  # fiscal year end -> revenue
+    sources: dict = field(default_factory=dict)  # item -> concept used, or "derived: ..."
+
+
+def _days(series: pd.Series) -> np.ndarray:
+    """Dates as whole days since 1970 (NaT becomes a very negative number)."""
+    missing = pd.isna(series).values
+    v = pd.to_datetime(series).values.astype("datetime64[D]")
+    out = (v - EPOCH).astype("int64")
+    out[missing] = -10**9
+    return out
+
+
+def _date(d: int) -> pd.Timestamp:
+    return pd.Timestamp(EPOCH + np.timedelta64(int(d), "D"))
+
+
+def day_number(when) -> int:
+    return int((np.datetime64(pd.Timestamp(when).date()) - EPOCH).astype(int))
+
+
+class ItemRows:
+    """One line item's facts as arrays, sorted so that the first row of each
+    period is the preferred concept's latest filing."""
+    __slots__ = ("start", "end", "days", "value", "filed", "rank", "concept", "taxonomy", "currency")
+
+    def __init__(self, rows: pd.DataFrame):
+        rows = rows.sort_values(["start", "end", "rank", "filed"], ascending=[True, True, True, False], na_position="first")
+        self.start = _days(rows["start"])
+        self.end = _days(rows["end"])
+        self.days = np.where(self.start > -10**8, self.end - self.start + 1, -1)
+        self.value = rows["value"].to_numpy(dtype=float)
+        self.filed = _days(rows["filed"])
+        self.rank = rows["rank"].to_numpy(dtype=int)
+        self.concept = rows["concept"].to_numpy(dtype=object)
+        self.taxonomy = rows["taxonomy"].to_numpy(dtype=object)
+        self.currency = rows["currency"].fillna("").to_numpy(dtype=object)
+
+    def known(self, t: int, currency: str | None = None) -> np.ndarray:
+        """Index of the rows in use on day t: filed by t and for a period
+        ending by t, one per period (the best concept, latest filing). With a
+        currency, amounts in other currencies are left out (counts and other
+        items without a currency are kept)."""
+        use = (self.filed <= t) & (self.end <= t)
+        if currency is not None:
+            use &= (self.currency == currency) | (self.currency == "")
+        ok = np.nonzero(use)[0]
+        if not len(ok):
+            return ok
+        keys = (self.start[ok] + 10**9) * 10**6 + self.end[ok]
+        _, first = np.unique(keys, return_index=True)
+        return ok[np.sort(first)]
+
+
+class CompanyFacts:
+    """A company's facts, split by line item once, so that snapshots on many
+    dates are quick.
+
+    A snapshot uses the currency of the latest report known on its date, so
+    a company that changes the currency it reports in (Rentokil Initial went
+    from pounds to dollars in 2025) is never mixed across the two."""
+
+    def __init__(self, facts: pd.DataFrame, quarterly: bool):
+        self.quarterly = quarterly
+        self.items: dict[str, ItemRows] = {}
+        self.filing_days = np.array([], dtype="int64")
+        self.filing_currency: list[str] = []
+        self.currency = None
+        if facts.empty:
+            return
+        unit = facts["unit"].astype(str)
+        cur = unit.map(unit_currency)
+        per_share = (unit.str.contains("/") & unit.str.endswith("shares") & cur.notna()).values
+        shares = (unit.str.endswith("shares") & ~unit.str.contains("/")).values
+        money = (~unit.str.contains("/") & cur.notna()).values
+        self.filing_days, self.filing_currency = filing_currencies(_days(facts["filed"])[money], cur[money].to_numpy(dtype=object))
+        self.currency = self.filing_currency[-1] if self.filing_currency else None
+        facts = facts.assign(currency=cur.where(money | per_share))
+        is_instant = facts["start"].isna().values
+        pairs = list(zip(facts["taxonomy"], facts["concept"]))
+        for item in ITEMS:
+            names = [("dei", c) for c in item.dei] + [("us-gaap", c) for c in item.us_gaap] + [("ifrs-full", c) for c in item.ifrs]
+            if item.partial:
+                split = partial_lines(facts, item)
+                names += [("us-gaap", c) for c in item.partial if c not in split]
+            rank = {pair: i for i, pair in enumerate(names)}
+            mask = np.fromiter((p in rank for p in pairs), dtype=bool, count=len(pairs))
+            if item.extension and not mask.any():
+                # A company's own concept, matched by name, when no standard one reports the item.
+                pattern = re.compile(item.extension)
+                mask = np.fromiter((t == "ext" and bool(pattern.match(c)) for t, c in pairs), dtype=bool, count=len(pairs))
+                for p, m in zip(pairs, mask):
+                    if m:
+                        rank[p] = len(names)
+            if item.shares:
+                mask &= shares
+            elif item.per_share:
+                mask &= per_share
+            else:
+                mask &= money
+            mask &= is_instant if item.kind == "instant" else ~is_instant
+            if not mask.any():
+                continue
+            rows = facts[mask].copy()
+            rows["rank"] = [rank[p] for p in zip(rows["taxonomy"], rows["concept"])]
+            if item.positive:
+                rows["value"] = rows["value"].abs()
+            self.items[item.name] = ItemRows(rows)
+
+    # -- single numbers ------------------------------------------------------
+
+    def _flow(self, r: ItemRows, idx: np.ndarray, end: int) -> tuple[float, str | None]:
+        if not len(idx):
+            return np.nan, None
+        e, s, d, v = r.end[idx], r.start[idx], r.days[idx], r.value[idx]
+        rank = r.rank[idx]
+        annual = (d >= 350) & (d <= 380)
+        hit = np.nonzero(annual & (np.abs(e - end) <= TOL))[0]
+        if len(hit):
+            j = hit[np.argmin(rank[hit])]
+            return float(v[j]), str(r.concept[idx][j])
+        if not self.quarterly:
+            return np.nan, None
+        part = np.nonzero((d >= 80) & (d < 350) & (np.abs(e - end) <= TOL))[0]
+        if not len(part):
+            return np.nan, None
+        j = part[np.lexsort((rank[part], -d[part]))[0]]
+        ys, ye, yd = s[j], e[j], d[j]
+        prev_fy = np.nonzero(annual & (np.abs(e - (ys - 1)) <= TOL))[0]
+        prev_ytd = np.nonzero((np.abs(s - (ys - YEAR)) <= TOL) & (np.abs(e - (ye - YEAR)) <= TOL) & (np.abs(d - yd) <= 15))[0]
+        if not len(prev_fy) or not len(prev_ytd):
+            return np.nan, None
+        a = prev_fy[np.argmin(rank[prev_fy])]
+        b = prev_ytd[np.argmin(rank[prev_ytd])]
+        return float(v[j] + v[a] - v[b]), str(r.concept[idx][j])
+
+    def _instant(self, r: ItemRows, idx: np.ndarray, end: int, lookback: int = 0) -> tuple[float, str | None]:
+        if not len(idx):
+            return np.nan, None
+        e = r.end[idx]
+        hit = np.nonzero(np.abs(e - end) <= TOL)[0]
+        if not len(hit) and lookback:
+            hit = np.nonzero((e <= end + TOL) & (e >= end - lookback))[0]
+            if len(hit):
+                hit = hit[e[hit] == e[hit].max()]
+        if not len(hit):
+            return np.nan, None
+        j = hit[np.argmin(r.rank[idx][hit])]
+        return float(r.value[idx][j]), str(r.concept[idx][j])
+
+    def _shares(self, r: ItemRows, idx: np.ndarray, end: int, t: int) -> tuple[float, str | None]:
+        """The cover-page count (dei) dated from E to t, else the balance
+        sheet count at E or in the 15 months before it."""
+        if not len(idx):
+            return np.nan, None
+        tax, e = r.taxonomy[idx], r.end[idx]
+        cover = np.nonzero((tax == "dei") & (e >= end - TOL) & (e <= t))[0]
+        if len(cover):
+            j = cover[np.argmax(e[cover] * 10**6 + r.filed[idx][cover])]
+            return float(r.value[idx][j]), "dei:" + str(r.concept[idx][j])
+        return self._instant(r, idx[tax != "dei"], end, lookback=455)
+
+    # -- the snapshot ----------------------------------------------------------
+
+    def currency_on(self, t: int) -> str | None:
+        """The currency of the latest report filed by day t."""
+        i = int(np.searchsorted(self.filing_days, t, side="right")) - 1
+        return self.filing_currency[i] if i >= 0 else None
+
+    def snapshot(self, as_of) -> Snapshot:
+        as_of = pd.Timestamp(as_of)
+        t = day_number(as_of)
+        basis = "TTM" if self.quarterly else "FY"
+        currency = self.currency_on(t)
+        if not self.items or currency is None:
+            return Snapshot(as_of, None, None, currency, basis)
+        known = {name: r.known(t, currency) for name, r in self.items.items()}
+        ends, firsts = [], []
+        for name in ANCHORS:
+            if name not in self.items:
+                continue
+            r, k = self.items[name], known[name]
+            d = r.days[k]
+            ok = ((d >= 350) & (d <= 380)) | (((d >= 80) & (d < 350)) if self.quarterly else np.zeros(len(d), bool))
+            ends.append(r.end[k][ok])
+            firsts.append(r.filed[k][ok])
+        if not ends or not sum(len(e) for e in ends):
+            return Snapshot(as_of, None, None, currency, basis)
+        all_ends, all_filed = np.concatenate(ends), np.concatenate(firsts)
+        end = int(all_ends.max())
+        available = int(all_filed[np.abs(all_ends - end) <= TOL].min())
+        snap = Snapshot(as_of, _date(end), _date(available), currency, basis)
+        empty = np.array([], dtype=int)
+        for label, when in (("current", end), ("prior", end - YEAR)):
+            values, sources = {}, {}
+            for item in ITEMS:
+                r = self.items.get(item.name)
+                k = known.get(item.name, empty)
+                if r is None:
+                    v, src = np.nan, None
+                elif item.name == "shares_outstanding":
+                    v, src = self._shares(r, k, when, t if label == "current" else when + 120)
+                elif item.kind == "instant":
+                    v, src = self._instant(r, k, when)
+                else:
+                    v, src = self._flow(r, k, when)
+                values[item.name] = v
+                if src:
+                    sources[item.name] = src
+            derive(values, sources)
+            setattr(snap, label, values)
+            if label == "current":
+                snap.sources = sources
+        snap.revenue_history = self._revenue_history(known)
+        return snap
+
+    def _revenue_history(self, known: dict) -> dict:
+        """Revenue by fiscal year end: reported, else gross profit + cost of
+        revenue for years with both."""
+        history = {}
+        r = self.items.get("revenue")
+        if r is not None:
+            k = known["revenue"]
+            ann = k[(r.days[k] >= 350) & (r.days[k] <= 380)]
+            for j in ann[np.argsort(-r.rank[ann], kind="stable")]:
+                history[_date(r.end[j])] = float(r.value[j])
+        gp, cogs = self.items.get("gross_profit"), self.items.get("cost_of_revenue")
+        if gp is not None and cogs is not None:
+            ga = {int(gp.end[j]): gp.value[j] for j in known["gross_profit"] if 350 <= gp.days[j] <= 380}
+            ca = {int(cogs.end[j]): cogs.value[j] for j in known["cost_of_revenue"] if 350 <= cogs.days[j] <= 380}
+            for e in set(ga) & set(ca):
+                history.setdefault(_date(e), float(ga[e] + ca[e]))
+        return dict(sorted(history.items()))
+
+
+def partial_lines(facts: pd.DataFrame, item, tolerance: float = 0.005) -> set[str]:
+    """The item's partial concepts that this company uses for only one line
+    of the item: those reported for some period next to another of the
+    item's concepts with a different value (more than `tolerance` apart).
+
+    Delta Air Lines reported 2025 capital spending of $4,499m as payments to
+    acquire productive assets and $978m of it as other productive assets
+    (ground property), so "other productive assets" is one line for Delta and
+    is never used as its total."""
+    concepts = set(item.us_gaap) | set(item.partial) | set(item.lines)
+    rows = facts[(facts["taxonomy"] == "us-gaap") & facts["concept"].isin(concepts) & facts["start"].notna()]
+    if rows.empty or not rows["concept"].isin(item.partial).any():
+        return set()
+    latest = (rows.sort_values("filed").drop_duplicates(["concept", "start", "end"], keep="last")
+              .assign(value=lambda f: f["value"].abs()))
+    split = set()
+    for _, g in latest.groupby(["start", "end"]):
+        if len(g) < 2:
+            continue
+        values = dict(zip(g["concept"], g["value"]))
+        for c in item.partial:
+            if c in values and any(abs(v - values[c]) > tolerance * max(abs(v), abs(values[c]), 1.0)
+                                   for k, v in values.items() if k != c):
+                split.add(c)
+    return split
+
+
+def filing_currencies(filed: np.ndarray, currency: np.ndarray) -> tuple[np.ndarray, list[str]]:
+    """Each filing day (sorted) and the currency most of that day's amounts
+    are in, ties going to the currency that comes first alphabetically."""
+    if not len(filed):
+        return np.array([], dtype="int64"), []
+    frame = pd.DataFrame({"filed": filed, "currency": currency})
+    counts = frame.groupby(["filed", "currency"]).size().reset_index(name="n")
+    counts = counts.sort_values(["filed", "n", "currency"], ascending=[True, False, True])
+    first = counts.drop_duplicates("filed")
+    return first["filed"].to_numpy(dtype="int64"), [str(c) for c in first["currency"]]
+
+
+def reporting_currency(facts: pd.DataFrame) -> str | None:
+    """The currency of the company's latest report: the one most of the
+    amounts filed on the latest filing day are in."""
+    unit = facts["unit"].astype(str)
+    cur = unit.map(unit_currency)
+    money = (~unit.str.contains("/") & cur.notna()).values
+    _, currencies = filing_currencies(_days(facts["filed"])[money], cur[money].to_numpy(dtype=object))
+    return currencies[-1] if currencies else None
+
+
+def snapshot(facts: pd.DataFrame, as_of, quarterly: bool) -> Snapshot:
+    """A company's figures as known on `as_of` (see the module notes)."""
+    return CompanyFacts(facts, quarterly).snapshot(as_of)
+
+
+def _missing(v) -> bool:
+    return v is None or not np.isfinite(v)
+
+
+def derive(v: dict, sources: dict) -> None:
+    """Fill items that can be worked out from others (see the module notes)."""
+    if _missing(v["revenue"]) and not _missing(v["gross_profit"]) and not _missing(v["cost_of_revenue"]):
+        v["revenue"] = v["gross_profit"] + v["cost_of_revenue"]
+        sources["revenue"] = "derived: gross profit + cost of revenue"
+    if _missing(v["gross_profit"]) and not _missing(v["revenue"]) and not _missing(v["cost_of_revenue"]):
+        v["gross_profit"] = v["revenue"] - v["cost_of_revenue"]
+        sources["gross_profit"] = "derived: revenue - cost of revenue"
+    if _missing(v["total_assets"]) and not _missing(v["current_assets"]) and not _missing(v["noncurrent_assets"]):
+        v["total_assets"] = v["current_assets"] + v["noncurrent_assets"]
+        sources["total_assets"] = "derived: current + non-current assets"
+    if _missing(v["sga"]) and not (_missing(v["selling"]) and _missing(v["admin"])):
+        v["sga"] = float(np.nansum([v["selling"], v["admin"]]))
+        sources["sga"] = "derived: selling + administrative"
+    if not _missing(v["operating_income"]):
+        v["ebit"] = v["operating_income"]
+        sources["ebit"] = sources.get("operating_income", "")
+    elif not _missing(v["pretax_income"]) and not _missing(v["interest_expense"]):
+        v["ebit"] = v["pretax_income"] + v["interest_expense"]
+        sources["ebit"] = "derived: pre-tax income + interest expense"
+    else:
+        v["ebit"] = np.nan
+    # Debt: a reported total, else its parts. Lease liabilities are left out
+    # on both sides of the Atlantic (US GAAP keeps operating leases outside debt).
+    if not _missing(v["debt_total"]):
+        v["debt"] = v["debt_total"]
+        sources["debt"] = sources.get("debt_total", "")
+        if sources.get("debt_total") == "LongTermDebt" and not _missing(v["short_borrowings"]):
+            v["debt"] += v["short_borrowings"]
+            sources["debt"] = "LongTermDebt + ShortTermBorrowings"
+    else:
+        current = v["debt_current"] if not _missing(v["debt_current"]) else v["short_borrowings"]
+        parts = [v["debt_noncurrent"], current]
+        v["debt"] = float(np.nansum(parts)) if not all(_missing(p) for p in parts) else np.nan
+        if not _missing(v["debt"]):
+            sources["debt"] = "derived: non-current + current borrowings"
+    # Capital expenditure needs the property, plant and equipment line;
+    # intangibles alone would overstate free cash flow.
+    capex = v["capex"]
+    if not _missing(capex) and not _missing(v["capex_intangibles"]):
+        capex = capex + v["capex_intangibles"]
+    v["capex_total"] = capex
+    v["fcf"] = v["cfo"] - capex if not _missing(v["cfo"]) and not _missing(capex) else np.nan
+    if _missing(v["shares_weighted"]) and not _missing(v["net_income"]) and not _missing(v["eps_basic"]) and v["eps_basic"] != 0:
+        v["shares_weighted"] = v["net_income"] / v["eps_basic"]
+        sources["shares_weighted"] = "derived: net income / basic EPS"
+    if _missing(v["shares_outstanding"]) and not _missing(v["shares_weighted"]):
+        v["shares_outstanding"] = v["shares_weighted"]
+        sources["shares_outstanding"] = sources.get("shares_weighted", "weighted average shares")
+
+
+def revenue_cagr(history: dict, end, years: int) -> float:
+    """Compound annual growth of revenue over `years` fiscal years to `end`:
+
+        CAGR = (R_end / R_(end - years)) ^ (1 / years) - 1
+
+    NaN when either year is missing or a revenue is not positive."""
+    if not history or end is None:
+        return np.nan
+    ends = sorted(history)
+    end = pd.Timestamp(end)
+    last = [e for e in ends if abs((e - end).days) <= TOL] or [e for e in ends if e <= end]
+    if not last:
+        return np.nan
+    e1 = last[-1]
+    target = e1 - pd.Timedelta(days=years * YEAR)
+    first = [e for e in ends if abs((e - target).days) <= 20]
+    if not first:
+        return np.nan
+    r0, r1 = history[first[0]], history[e1]
+    if r0 <= 0 or r1 <= 0:
+        return np.nan
+    return (r1 / r0) ** (1.0 / years) - 1.0

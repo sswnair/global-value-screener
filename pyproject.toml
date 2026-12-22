@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "global-value-screener"
+version = "0.1.0"
+description = "Undervalued stocks in the S&P 500, FTSE 100 and STOXX 600, from company filings and daily prices, screened for earnings quality and tested on past picks"
+readme = "README.md"
+authors = [{ name = "Sanjay Nair" }]
+requires-python = ">=3.10"
+dependencies = [
+    "certifi",
+    "numpy>=1.24",
+    "pandas>=2.2",
+    "scipy>=1.11",
+    "yfinance>=0.2.40",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+value-screener = "value_screener.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
