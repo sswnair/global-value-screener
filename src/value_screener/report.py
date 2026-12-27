@@ -12,12 +12,28 @@ import re
 import numpy as np
 import pandas as pd
 
-from .universe import FUNDS
+from .universe import SMALL_FUNDS, funds_of
 
 INK, INK2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
 BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"
-INDEX_NAME = {"CSPX": "S&P 500", "ISF": "FTSE 100", "EXSA": "STOXX Europe 600"}
-
+INDEX_NAME = {"CSPX": "S&P 500", "ISF": "FTSE 100", "EXSA": "STOXX Europe 600",
+              "IWM": "Russell 2000", "SPYF": "FTSE SmallCap", "ESCE": "MSCI Europe Small Cap"}
+# Each universe's wording, and its groups of companies that are ranked together.
+LARGE = {
+    "title": "Value screener: S&P 500, FTSE 100 and STOXX Europe 600",
+    "reads": "the holdings of three iShares index funds",
+    "regions": (("US", "S&P 500"), ("Europe", "FTSE 100 and STOXX Europe 600")),
+    "holdings": "iShares holdings and prices",
+    "axis": {},
+}
+SMALL_CAPS = {
+    "title": "Value screener, small caps: Russell 2000, FTSE SmallCap and MSCI Europe Small Cap",
+    "reads": "the holdings of index funds on the Russell 2000, the FTSE All-Share and the MSCI Europe Small Cap",
+    "regions": (("US", "Russell 2000"), ("UK", "FTSE SmallCap"), ("Europe", "MSCI Europe Small Cap")),
+    "holdings": "Fund holdings and prices",
+    # Small caps' growth rates are spread wider.
+    "axis": {"low": -0.5, "high": 0.5, "fewest": 5, "count_edge": True},
+}
 
 
 # ---------------------------------------------------------------------------
@@ -36,13 +52,16 @@ def num(x, digits=2) -> str:
     return "n/a" if x is None or not np.isfinite(x) else f"{x:,.{digits}f}"
 
 
-def money_bn(x) -> str:
-    return "n/a" if x is None or not np.isfinite(x) else f"${x / 1e9:,.1f}bn"
+def money(x) -> str:
+    """Dollars, in billions from a billion up and in millions below it."""
+    if x is None or not np.isfinite(x):
+        return "n/a"
+    return f"${x / 1e9:,.1f}bn" if x >= 999.5e6 else f"${x / 1e6:,.0f}m"
 
 
 SUFFIXES = {"INC", "CORP", "CORPORATION", "PLC", "CO", "LTD", "SA", "AG", "NV", "SE", "AB", "ASA", "SPA", "REIT",
             "ORD", "SHS", "CLASS", "CLA", "CL", "A", "B", "C", "N", "PAR", "PS", "SERIES", "HOLDINGS", "THE"}
-SMALL = {"OF", "AND", "THE", "DE", "DES", "DU", "LA", "LE", "DI", "DEL", "VAN", "VON", "FOR"}
+LOWER = {"OF", "AND", "THE", "DE", "DES", "DU", "LA", "LE", "DI", "DEL", "VAN", "VON", "FOR"}
 # Short words that are ordinary words, not initials.
 WORDS = {"AIR", "OIL", "GAS", "CAR", "NEW", "ONE", "TWO", "ART", "BIO", "SUN", "SEA", "BAY", "RED", "WAY", "TOP",
          "KEY", "WEB", "NET", "AGE", "LAB", "BOX", "SOL", "ON", "BIG", "LAND", "TEA", "ICE"}
@@ -51,14 +70,17 @@ WORDS = {"AIR", "OIL", "GAS", "CAR", "NEW", "ONE", "TWO", "ART", "BIO", "SUN", "
 def display_name(name: str) -> str:
     """iShares' upper-case name, readable: suffixes like INC, PLC and
     CLASS A dropped; initials (CVS, MGM, M&T) kept in capitals; other words
-    in title case."""
+    in title case. State Street writes names the way the companies do, so
+    those only lose their PLC or Ltd."""
+    if str(name) != str(name).upper():
+        return re.sub(r"\s+(?:P\.?L\.?C\.?|Ltd\.?|Public Limited Company)(?:\s+Class [A-Z])?$", "", str(name), flags=re.I)
     words = str(name).replace("  ", " ").split()
     while len(words) > 1 and words[-1].upper().strip(".,") in SUFFIXES:
         words.pop()
     out = []
     for i, w in enumerate(words):
         core = w.strip(".,()")
-        if core.upper() in SMALL and i > 0:
+        if core.upper() in LOWER and i > 0:
             out.append(w.lower())
         elif (len(core) <= 3 and core.isalpha() and core.upper() not in WORDS) or ("&" in core and len(core) <= 4):
             out.append(w.upper())
@@ -66,6 +88,27 @@ def display_name(name: str) -> str:
             t = w[:1].upper() + w[1:].lower()
             out.append(re.sub(r"\((\w)\)", lambda m: "(" + m.group(1).upper() + ")", t))
     return " ".join(out)
+
+
+# More ordinary words, from the small caps' names.
+SMALL_CAP_WORDS = {"BAR", "BEL", "BIT", "BOW", "BY", "CAL", "CAT", "COM", "CUE", "DEL", "DEX", "DOT", "DR", "DRI", "EL",
+                   "END", "ERA", "EVE", "FIX", "FOX", "HUB", "HUT", "IN", "JOE", "MAN", "MAR", "MET", "MID", "OAK", "OLD",
+                   "PAN", "PAR", "PER", "PET", "PRO", "REN", "RUN", "SIX", "SKY", "SON", "ST", "THE", "VAN", "VIA", "VOX"}
+FORMS = {"INC": "Inc", "CORP": "Corp", "CO": "Co", "PLC": "plc", "LTD": "Ltd", "HOLDINGS": "Holdings", "SPA": "SpA",
+         **{x: x for x in ("SA", "AG", "NV", "SE", "AB", "ASA")}}
+
+
+def shown_name(r) -> str:
+    """The name for one row of the screen. A small cap with a one-word name
+    keeps its Inc or plc (Gold Inc, Future plc), because few readers would
+    know the word is a company."""
+    short = display_name(r.name)
+    if r.fund not in SMALL_FUNDS:
+        return short
+    short = " ".join(w.title() if w.strip(".,()") in SMALL_CAP_WORDS else w for w in short.split())
+    words = str(r.name).split()
+    form = FORMS.get(words[1].upper().strip(".,")) if " " not in short and len(words) > 1 else None
+    return f"{short} {form}" if form else short
 
 
 def month_name(when) -> str:
@@ -93,23 +136,28 @@ def _ticks(lo: float, hi: float, n: int = 5) -> list[float]:
     start = math.ceil(lo / step) * step
     out, v = [], start
     while v <= hi + 1e-12:
-        out.append(round(v, 10))
+        out.append(round(v, 10) + 0.0)      # + 0.0 turns -0.0 into 0.0
         v += step
     return out
 
 
-def growth_chart(cand: pd.DataFrame, title: str, width: int = 640, height: int = 400) -> str:
+def growth_chart(cand: pd.DataFrame, title: str, width: int = 640, height: int = 400,
+                 low: float = -0.3, high: float = 0.4, fewest: int = 1, count_edge: bool = False) -> str:
     """Implied growth (y) against delivered revenue growth (x) for value
     candidates; points under the diagonal ask for less growth than the
-    company has delivered."""
+    company has delivered. Growth beyond `low` or `high` is drawn at the edge
+    (with `count_edge` the axis says for how many companies). No chart for
+    fewer than `fewest` companies."""
     d = cand.dropna(subset=["implied_growth", "revenue_cagr"]).copy()
-    if d.empty:
+    if len(d) < fewest:
         return ""
     vals = np.concatenate([d["implied_growth"].values, d["revenue_cagr"].values])
-    lo = max(-0.3, math.floor(np.nanmin(vals) * 20) / 20 - 0.05)
-    hi = min(0.4, math.ceil(np.nanmax(vals) * 20) / 20 + 0.05)
+    lo = max(low, math.floor(np.nanmin(vals) * 20) / 20 - 0.05)
+    hi = min(high, math.ceil(np.nanmax(vals) * 20) / 20 + 0.05)
     d["x"] = d["revenue_cagr"].clip(lo, hi)
     d["y"] = d["implied_growth"].clip(lo, hi)
+    beyond = int(((d["x"] != d["revenue_cagr"]) | (d["y"] != d["implied_growth"])).sum()) if count_edge else 0
+    edge = f" ({beyond} beyond {hi * 100:.0f}%, drawn at the edge)" if beyond else ""
     left, right, top, bottom = 56, 16, 36, 48
     pw, ph = width - left - right, height - top - bottom
     sx = lambda v: left + (v - lo) / (hi - lo) * pw  # noqa: E731
@@ -129,7 +177,7 @@ def growth_chart(cand: pd.DataFrame, title: str, width: int = 640, height: int =
         tip = f"{r.tickers}: implied {r.implied_growth * 100:.1f}%, delivered {r.revenue_cagr * 100:.1f}%"
         parts.append(f'<circle cx="{sx(r.x):.1f}" cy="{sy(r.y):.1f}" r="4.5" fill="{color}" stroke="#ffffff" stroke-width="1.5">'
                      f'<title>{esc(tip)}</title></circle>')
-    parts.append(f'<text x="{left + pw / 2:.1f}" y="{height - 8}" text-anchor="middle" fill="{INK2}">Revenue growth delivered, three-year CAGR</text>')
+    parts.append(f'<text x="{left + pw / 2:.1f}" y="{height - 8}" text-anchor="middle" fill="{INK2}">Revenue growth delivered, three-year CAGR{edge}</text>')
     parts.append(f'<text transform="translate(14 {top + ph / 2:.1f}) rotate(-90)" text-anchor="middle" fill="{INK2}">Growth the price implies, next ten years</text>')
     lx = left + 12
     parts.append(f'<circle cx="{lx}" cy="{top + 10}" r="4.5" fill="{BLUE}"/><text x="{lx + 10}" y="{top + 14}" fill="{INK}">pick</text>')
@@ -233,7 +281,7 @@ def coverage_table(screen: pd.DataFrame) -> pd.DataFrame:
     share of index weight)."""
     reasons = sorted(r for r in screen["excluded"].unique() if r)
     cols = {}
-    for fund in FUNDS:
+    for fund in funds_of(screen):
         sel = screen[screen[f"in_{fund.lower()}"]]
         w = sel[f"weight_{fund.lower()}"]
         total = w.sum()
@@ -260,7 +308,7 @@ def coverage_numbers(screen: pd.DataFrame) -> dict:
     """Per index: companies, scored, the share of index weight scored and
     the picks (the numbers behind coverage_table, for summary.json)."""
     out = {}
-    for fund in FUNDS:
+    for fund in funds_of(screen):
         sel = screen[screen[f"in_{fund.lower()}"]]
         w = sel[f"weight_{fund.lower()}"]
         scored = sel["excluded"] == ""
@@ -287,7 +335,7 @@ def region_numbers(screen: pd.DataFrame, region: str, largest: int = 3) -> dict:
         "growth_checked": int(len(growth)),
         "median_implied_growth": _number(growth["implied_growth"].median()) if len(growth) else None,
         "median_revenue_cagr": _number(growth["revenue_cagr"].median()) if len(growth) else None,
-        "largest_gaps": [{"name": display_name(r.name), "ticker": r.tickers, "implied_growth": _number(r.implied_growth),
+        "largest_gaps": [{"name": shown_name(r), "ticker": r.tickers, "implied_growth": _number(r.implied_growth),
                           "revenue_cagr": _number(r.revenue_cagr)} for r in top.itertuples(index=False)],
     }
 
@@ -305,8 +353,8 @@ def picks_html(sel: pd.DataFrame) -> str:
         else:
             implied, delivered = pct(r.implied_growth), pct(r.revenue_cagr)
         body.append(
-            f"<tr><td>{esc(r.tickers)}</td><td>{esc(display_name(r.name))}</td><td>{esc(r.sector)}</td><td>{esc(r.country)}</td>"
-            f"<td class=n>{money_bn(r.market_cap_usd)}</td><td class=n>{num(r.value_score)}</td>"
+            f"<tr><td>{esc(r.tickers)}</td><td>{esc(shown_name(r))}</td><td>{esc(r.sector)}</td><td>{esc(r.country)}</td>"
+            f"<td class=n>{money(r.market_cap_usd)}</td><td class=n>{num(r.value_score)}</td>"
             f"<td class=n>{pct(r.earnings_yield)}</td><td class=n>{pct(r.ebit_yield)}</td><td class=n>{pct(r.book_yield, 0)}</td>"
             f"<td class=n>{pct(r.fcf_yield)}</td><td class=n>{int(r.f_score)} of {int(r.f_signals)}</td>"
             f"<td class=n>{num(r.m_score)}</td><td class=n>{implied}</td><td class=n>{delivered}</td></tr>")
@@ -315,7 +363,7 @@ def picks_html(sel: pd.DataFrame) -> str:
 
 def unchecked_html(sel: pd.DataFrame) -> str:
     head = "<tr><th>Ticker</th><th>Company</th><th>Sector</th><th>Country</th><th>Value score</th><th>Why the growth check can't run</th></tr>"
-    body = [f"<tr><td>{esc(r.tickers)}</td><td>{esc(display_name(r.name))}</td><td>{esc(r.sector)}</td><td>{esc(r.country)}</td>"
+    body = [f"<tr><td>{esc(r.tickers)}</td><td>{esc(shown_name(r))}</td><td>{esc(r.sector)}</td><td>{esc(r.country)}</td>"
             f"<td class=n>{num(r.value_score)}</td><td>{esc(r.valuation_note)}</td></tr>"
             for r in sel.sort_values("value_score", ascending=False).itertuples(index=False)]
     return f"<table>{head}{''.join(body)}</table>"
@@ -350,9 +398,27 @@ footer{color:var(--ink2);margin-top:40px;font-size:13px}
 """
 
 
-def build(screen: pd.DataFrame, freshness: dict, backtest: dict | None, out: pathlib.Path) -> dict:
+def layout_of(screen: pd.DataFrame) -> dict:
+    """The wording and the regions of the universe a screen is of."""
+    return SMALL_CAPS if funds_of(screen) is SMALL_FUNDS else LARGE
+
+
+def small_cap_notes(trusts: int | None) -> str:
+    """Where the FTSE SmallCap's members come from, and why the small caps
+    have no test of past picks."""
+    count = f"{trusts} " if trusts else "its "
+    return (
+        "<p>No fund follows the FTSE SmallCap on its own. Its companies here are the stocks in State Street's FTSE All-Share fund "
+        f"that are not in iShares' FTSE 100 and FTSE 250 funds, without {count}investment trusts, which trade on their net asset "
+        "value. State Street holds a sample of the index, so some of the smallest companies are missing.</p>"
+        "<p>There is no test of past picks for small caps. Small companies are often bought or delisted, and free price data "
+        "drops them, so a test would miss many of the stocks the screen would have held.</p>")
+
+
+def build(screen: pd.DataFrame, freshness: dict, backtest: dict | None, out: pathlib.Path, notes: dict | None = None) -> dict:
     """Write report.html, the CSV files and summary.json into `out`; return the summary."""
     out.mkdir(parents=True, exist_ok=True)
+    funds, layout, notes = funds_of(screen), layout_of(screen), notes or {}
     as_of = pd.Timestamp(screen["as_of"].iloc[0])
     cov = coverage_table(screen)
     screen.to_csv(out / "screen.csv", index=False)
@@ -363,11 +429,13 @@ def build(screen: pd.DataFrame, freshness: dict, backtest: dict | None, out: pat
     scored = int((screen["excluded"] == "").sum())
     sections = []
     sections.append(
-        f"<p>Every weekday this screen reads the holdings of three iShares index funds, the companies' own filed "
+        f"<p>Every weekday this screen reads {layout['reads']}, the companies' own filed "
         f"accounts and the day's prices. It ranks each stock's value yields against its sector, removes stocks whose "
         f"earnings look weak or doubtful, and checks what growth the price implies. Of {len(screen):,} companies, "
         f"{scored:,} could be scored and {len(picks)} pass every check.</p>")
-    for fund in FUNDS:
+    if layout is SMALL_CAPS:
+        sections.append(small_cap_notes(notes.get("investment_trusts")))
+    for fund in funds:
         sel = picks[picks[f"in_{fund.lower()}"]]
         sections.append(f"<h2>{INDEX_NAME[fund]}: {len(sel)} picks</h2>" + picks_html(sel))
     unchecked = screen[(screen["excluded"] == "") & (screen["value_score"] >= 0.8) & screen["quality_pass"]
@@ -377,15 +445,15 @@ def build(screen: pd.DataFrame, freshness: dict, backtest: dict | None, out: pat
             f"<h2>Cheap and sound, growth not checked: {len(unchecked)}</h2>"
             "<p>These pass the value and quality checks, but the growth check could not be run, so they are not picks.</p>"
             + unchecked_html(unchecked))
-    for region, label in (("US", "S&P 500"), ("Europe", "FTSE 100 and STOXX Europe 600")):
+    for region, label in layout["regions"]:
         cand = screen[(screen["region"] == region) & (screen["value_score"] >= 0.8) & screen["quality_pass"] & ~screen["financial"]]
-        svg = growth_chart(cand, f"Cheap, sound {label} stocks: growth the price asks for")
+        svg = growth_chart(cand, f"Cheap, sound {label} stocks: growth the price asks for", **layout["axis"])
         if svg:
             sections.append(f"<figure>{svg}</figure>")
     sections.append("<h2>Coverage</h2><p>Left out counts give the share of each index's weight in brackets.</p>" + frame_html(cov))
     if backtest:
         sections.append(backtest_html(backtest))
-    fresh = [("iShares holdings and prices", freshness.get("holdings")), ("SEC filings, latest", freshness.get("sec")),
+    fresh = [(layout["holdings"], freshness.get("holdings")), ("SEC filings, latest", freshness.get("sec")),
              ("ESEF reports, latest", freshness.get("esef")), ("Yahoo monthly returns, to", freshness.get("prices")),
              ("Exchange rates", freshness.get("fx")), ("Damodaran implied ERP, month of", freshness.get("erp")),
              ("Damodaran country risk update", freshness.get("country_risk"))]
@@ -395,7 +463,7 @@ def build(screen: pd.DataFrame, freshness: dict, backtest: dict | None, out: pat
     sections.append(f"<h2>How current each source is</h2><table><tr><th>Source</th><th>Date</th></tr>{rows}</table>")
     page = (f"<!DOCTYPE html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
             f"<title>Value screener, {day(as_of)}</title><style>{CSS}</style></head><body><main>"
-            f"<h1>Value screener: S&amp;P 500, FTSE 100 and STOXX Europe 600</h1>"
+            f"<h1>{esc(layout['title'])}</h1>"
             f"<p class=sub>Prices of {day(as_of)}. Sanjay Nair, CFA</p>{''.join(sections)}"
             f"<footer>Sanjay Nair, CFA · <a href='https://sswnair.github.io'>sswnair.github.io</a></footer></main></body></html>")
     (out / "report.html").write_text(page, encoding="utf-8")
@@ -403,10 +471,11 @@ def build(screen: pd.DataFrame, freshness: dict, backtest: dict | None, out: pat
         "as_of": as_of.strftime("%Y-%m-%d"),
         "companies": int(len(screen)),
         "scored": scored,
-        "picks": {INDEX_NAME[f]: picks.loc[picks[f"in_{f.lower()}"], "tickers"].tolist() for f in FUNDS},
+        "picks": {INDEX_NAME[f]: picks.loc[picks[f"in_{f.lower()}"], "tickers"].tolist() for f in funds},
         "coverage": coverage_numbers(screen),
-        "regions": {region: region_numbers(screen, region) for region in ("US", "Europe")},
+        "regions": {region: region_numbers(screen, region) for region, _ in layout["regions"]},
         "freshness": freshness,
+        **notes,
     }
     if backtest:
         summary["backtest"] = {k: v for k, v in backtest.get("headline", {}).items()}

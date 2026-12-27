@@ -33,7 +33,7 @@ import pandas as pd
 
 from . import valuation
 
-MARKET = {"US": ("CSPX.L", "USD"), "Europe": ("EXSA.DE", "EUR")}
+MARKET = {"US": ("CSPX.L", "USD"), "Europe": ("EXSA.DE", "EUR"), "UK": ("EXSA.DE", "EUR")}   # UK: the FTSE SmallCap
 FX_SYMBOLS = {c: f"EUR{c}=X" for c in ("USD", "GBP", "CHF", "SEK", "DKK", "NOK", "PLN", "CZK", "HUF")}
 WINDOW = 60
 MIN_MONTHS = 24
@@ -58,11 +58,11 @@ def monthly_returns(adjclose: pd.DataFrame, as_of=None) -> pd.DataFrame:
     return rets.iloc[1:]
 
 
-def fx_table(closes: dict[str, pd.Series]) -> pd.DataFrame:
+def fx_table(closes: dict[str, pd.Series], symbols: dict[str, str] = FX_SYMBOLS) -> pd.DataFrame:
     """Units of each currency per euro by date, from Yahoo EURxxx=X closes;
     EUR itself is 1."""
     cols = {}
-    for ccy, sym in FX_SYMBOLS.items():
+    for ccy, sym in symbols.items():
         if sym in closes:
             s = closes[sym].dropna()
             cols[ccy] = s[s > 0]

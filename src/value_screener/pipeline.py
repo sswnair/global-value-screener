@@ -26,6 +26,7 @@ import datetime as dt
 import io
 import json
 import pathlib
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -47,6 +48,7 @@ FRED = {
 HISTORY_START = {"CSPX": "2014-12", "ISF": "2020-12", "EXSA": "2020-12"}
 PRICES_START = "2009-11-01"   # five years of returns before the first month end of the test, for betas
 ESEF_NEW_PER_RUN = 20
+ESEF_MINUTES = 10         # filings.xbrl.org can be slow; the rest follow the next day
 
 
 @dataclass
@@ -65,6 +67,7 @@ class Inputs:
     returns: pd.DataFrame          # monthly total returns by Yahoo symbol, in the listing's currency
     freshness: dict = field(default_factory=dict)
     history: pd.DataFrame | None = None
+    notes: dict = field(default_factory=dict)     # figures only the small cap report gives
 
 
 # ---------------------------------------------------------------------------
@@ -394,7 +397,10 @@ def update_esef(cache: pathlib.Path, data: pathlib.Path, log=print) -> None:
         if key not in best or score < best[key][0]:
             best[key] = (score, url, filed)
     todo = sorted(best.items(), key=lambda kv: kv[0][1], reverse=True)[:ESEF_NEW_PER_RUN]
+    stop, done = time.monotonic() + ESEF_MINUTES * 60, 0
     for (lei, pe), (_, url, filed) in todo:
+        if time.monotonic() > stop:
+            break
         try:
             facts = xbrl.parse_xbrl_json(sources.xbrl_json(url), filed, accn=pe)
         except Exception as exc:
@@ -402,8 +408,9 @@ def update_esef(cache: pathlib.Path, data: pathlib.Path, log=print) -> None:
             continue
         lines = esef_lines(facts, lei, pe, filed)
         (folder / f"{lei}_{pe}.tsv").write_text(lines)
+        done += 1
     if todo:
-        log(f"ESEF: {len(todo)} new reports")
+        log(f"ESEF: {done} new reports")
 
 
 def esef_lines(facts: pd.DataFrame, lei: str, report: str, filed: str) -> str:

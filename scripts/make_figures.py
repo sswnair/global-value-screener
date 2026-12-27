@@ -25,9 +25,13 @@ def main() -> None:
     screen = pd.read_csv(run / "screen.csv")
     for col in ("pick", "quality_pass", "financial"):
         screen[col] = screen[col].astype(str).str.lower().eq("true")
-    for region, name, label in (("US", "growth_us.svg", "S&P 500"), ("Europe", "growth_europe.svg", "FTSE 100 and STOXX 600")):
+    figures = (("US", "growth_us.svg", "S&P 500"), ("Europe", "growth_europe.svg", "FTSE 100 and STOXX 600"))
+    if report.layout_of(screen) is report.SMALL_CAPS:
+        figures = (("US", "growth_small_us.svg", "Russell 2000"), ("UK", "growth_small_uk.svg", "FTSE SmallCap"),
+                   ("Europe", "growth_small_europe.svg", "MSCI Europe Small Cap"))
+    for region, name, label in figures:
         cand = screen[(screen["region"] == region) & (screen["value_score"] >= 0.8) & screen["quality_pass"] & ~screen["financial"]]
-        svg = report.growth_chart(cand, f"Cheap, sound {label} stocks: growth the price asks for")
+        svg = report.growth_chart(cand, f"Cheap, sound {label} stocks: growth the price asks for", **report.layout_of(screen)["axis"])
         (out / name).write_text(svg, encoding="utf-8")
     if (run / "backtest_returns.csv").exists():
         port = pd.read_csv(run / "backtest_returns.csv", index_col=0, parse_dates=True)

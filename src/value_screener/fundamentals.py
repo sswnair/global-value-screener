@@ -29,6 +29,10 @@ Derived items, each used only when the reported one is missing:
     FCF          = operating cash flow - capex (PP&E, plus intangibles when given)
     shares       = reported count, else the latest count in the 15 months
                    before E, else weighted average shares, else net income / EPS
+For the small caps only, because the large cap screen doesn't read the lines
+they need:
+    equity       = total equity - minority interest
+    debt         = also borrowings by type (see small_cap_debt)
 """
 
 from __future__ import annotations
@@ -81,9 +85,9 @@ def day_number(when) -> int:
 class ItemRows:
     """One line item's facts as arrays, sorted so that the first row of each
     period is the preferred concept's latest filing."""
-    __slots__ = ("start", "end", "days", "value", "filed", "rank", "concept", "taxonomy", "currency")
+    __slots__ = ("start", "end", "days", "value", "filed", "rank", "concept", "taxonomy", "currency", "combine")
 
-    def __init__(self, rows: pd.DataFrame):
+    def __init__(self, rows: pd.DataFrame, combine: str = ""):
         rows = rows.sort_values(["start", "end", "rank", "filed"], ascending=[True, True, True, False], na_position="first")
         self.start = _days(rows["start"])
         self.end = _days(rows["end"])
@@ -94,10 +98,12 @@ class ItemRows:
         self.concept = rows["concept"].to_numpy(dtype=object)
         self.taxonomy = rows["taxonomy"].to_numpy(dtype=object)
         self.currency = rows["currency"].fillna("").to_numpy(dtype=object)
+        self.combine = combine
 
     def known(self, t: int, currency: str | None = None) -> np.ndarray:
         """Index of the rows in use on day t: filed by t and for a period
-        ending by t, one per period (the best concept, latest filing). With a
+        ending by t, one per period (the best concept, latest filing), or for
+        an item that combines its concepts one per period and concept. With a
         currency, amounts in other currencies are left out (counts and other
         items without a currency are kept)."""
         use = (self.filed <= t) & (self.end <= t)
@@ -107,6 +113,8 @@ class ItemRows:
         if not len(ok):
             return ok
         keys = (self.start[ok] + 10**9) * 10**6 + self.end[ok]
+        if self.combine:
+            keys = keys * 1000 + self.rank[ok]
         _, first = np.unique(keys, return_index=True)
         return ok[np.sort(first)]
 
@@ -119,8 +127,9 @@ class CompanyFacts:
     a company that changes the currency it reports in (Rentokil Initial went
     from pounds to dollars in 2025) is never mixed across the two."""
 
-    def __init__(self, facts: pd.DataFrame, quarterly: bool):
-        self.quarterly = quarterly
+    def __init__(self, facts: pd.DataFrame, quarterly: bool, small_caps: bool = False):
+        self.quarterly, self.small_caps = quarterly, small_caps
+        self.wanted = [item for item in ITEMS if small_caps or not item.small_caps]
         self.items: dict[str, ItemRows] = {}
         self.filing_days = np.array([], dtype="int64")
         self.filing_currency: list[str] = []
@@ -137,7 +146,7 @@ class CompanyFacts:
         facts = facts.assign(currency=cur.where(money | per_share))
         is_instant = facts["start"].isna().values
         pairs = list(zip(facts["taxonomy"], facts["concept"]))
-        for item in ITEMS:
+        for item in self.wanted:
             names = [("dei", c) for c in item.dei] + [("us-gaap", c) for c in item.us_gaap] + [("ifrs-full", c) for c in item.ifrs]
             if item.partial:
                 split = partial_lines(facts, item)
@@ -150,7 +159,7 @@ class CompanyFacts:
                 mask = np.fromiter((t == "ext" and bool(pattern.match(c)) for t, c in pairs), dtype=bool, count=len(pairs))
                 for p, m in zip(pairs, mask):
                     if m:
-                        rank[p] = len(names)
+                        rank[p] = rank.get(p, len(rank)) if item.combine else len(names)
             if item.shares:
                 mask &= shares
             elif item.per_share:
@@ -164,7 +173,7 @@ class CompanyFacts:
             rows["rank"] = [rank[p] for p in zip(rows["taxonomy"], rows["concept"])]
             if item.positive:
                 rows["value"] = rows["value"].abs()
-            self.items[item.name] = ItemRows(rows)
+            self.items[item.name] = ItemRows(rows, item.combine)
 
     # -- single numbers ------------------------------------------------------
 
@@ -206,6 +215,18 @@ class CompanyFacts:
             return np.nan, None
         j = hit[np.argmin(r.rank[idx][hit])]
         return float(r.value[idx][j]), str(r.concept[idx][j])
+
+    def _combined(self, r: ItemRows, idx: np.ndarray, end: int) -> tuple[float, str | None]:
+        """The sum or the largest of the item's lines at the balance sheet date."""
+        near = idx[np.abs(r.end[idx] - end) <= TOL]
+        if not len(near):
+            return np.nan, None
+        near = near[r.end[near] == r.end[near].max()]
+        value = np.maximum(r.value[near], 0.0)
+        if r.combine == "max":
+            j = int(np.argmax(value))
+            return float(value[j]), str(r.concept[near][j])
+        return float(value.sum()), " + ".join(str(c) for c, v in zip(r.concept[near], value) if v) or str(r.concept[near][0])
 
     def _shares(self, r: ItemRows, idx: np.ndarray, end: int, t: int) -> tuple[float, str | None]:
         """The cover-page count (dei) dated from E to t, else the balance
@@ -252,13 +273,15 @@ class CompanyFacts:
         empty = np.array([], dtype=int)
         for label, when in (("current", end), ("prior", end - YEAR)):
             values, sources = {}, {}
-            for item in ITEMS:
+            for item in self.wanted:
                 r = self.items.get(item.name)
                 k = known.get(item.name, empty)
                 if r is None:
                     v, src = np.nan, None
                 elif item.name == "shares_outstanding":
                     v, src = self._shares(r, k, when, t if label == "current" else when + 120)
+                elif item.combine:
+                    v, src = self._combined(r, k, when)
                 elif item.kind == "instant":
                     v, src = self._instant(r, k, when)
                 else:
@@ -267,6 +290,8 @@ class CompanyFacts:
                 if src:
                     sources[item.name] = src
             derive(values, sources)
+            if self.small_caps:
+                small_cap_debt(values, sources)
             setattr(snap, label, values)
             if label == "current":
                 snap.sources = sources
@@ -364,6 +389,11 @@ def derive(v: dict, sources: dict) -> None:
     if _missing(v["sga"]) and not (_missing(v["selling"]) and _missing(v["admin"])):
         v["sga"] = float(np.nansum([v["selling"], v["admin"]]))
         sources["sga"] = "derived: selling + administrative"
+    total = v.pop("equity_total", np.nan)
+    if not _missing(total) and _missing(v["equity"]):
+        minority = v["minority_interest"]
+        v["equity"] = total - (0.0 if _missing(minority) else minority)
+        sources["equity"] = "derived: total equity - minority interest"
     if not _missing(v["operating_income"]):
         v["ebit"] = v["operating_income"]
         sources["ebit"] = sources.get("operating_income", "")
@@ -401,12 +431,58 @@ def derive(v: dict, sources: dict) -> None:
         sources["shares_outstanding"] = sources.get("shares_weighted", "weighted average shares")
 
 
-def revenue_cagr(history: dict, end, years: int) -> float:
+def small_cap_debt(v: dict, sources: dict) -> None:
+    """A small cap's debt, which it often reports by type only: a credit
+    line, bank loans, bonds or convertible notes.
+
+        long-term  = the larger of the reported figure and the sum of the types
+        short-term = the larger of the reported figures (the current part of
+                     long-term debt plus short-term borrowings) and the sum
+                     of the types
+        debt       = the larger of long-term + short-term and the reported total
+
+    A company with neither a total nor a long-term figure may give a total by
+    type (notes payable, say); that counts when it is larger. One without any
+    borrowing line takes its financial liabilities, which is what Italian and
+    Spanish companies call their debt. A company's own line that puts leases
+    together with borrowings counts in full. The long-term figure replaces
+    the one the Piotroski and Beneish scores read."""
+    types = {k: v.pop(k, np.nan) for k in ("debt_types_noncurrent", "debt_types_current", "debt_types_total",
+                                           "financial_noncurrent", "financial_current")}
+
+    def largest(*xs):
+        return max((x for x in xs if not _missing(x)), default=np.nan)
+
+    def total(*xs):
+        return np.nan if all(_missing(x) for x in xs) else float(sum(x for x in xs if not _missing(x)))
+
+    current = v["debt_current"]
+    # DebtCurrent has the short-term borrowings already, and the same amount twice is one line with two names.
+    if sources.get("debt_current") != "DebtCurrent" and v["short_borrowings"] != current:
+        current = total(current, v["short_borrowings"])
+    long_term, short_term = largest(v["debt_noncurrent"], types["debt_types_noncurrent"]), largest(current, types["debt_types_current"])
+    debt = largest(v["debt"], total(long_term, short_term))
+    note = "long-term + short-term borrowings"
+    if not long_term > 0 and not v["debt_total"] > 0 and types["debt_types_total"] > (0.0 if _missing(debt) else debt):
+        debt = long_term = types["debt_types_total"]
+        note = sources.get("debt_types_total", "")
+    if _missing(debt):
+        long_term = types["financial_noncurrent"]
+        debt, note = total(long_term, types["financial_current"]), "financial liabilities"
+    if not _missing(debt) and debt != v["debt"]:
+        v["debt"], sources["debt"] = debt, note
+    v["debt_noncurrent"] = long_term
+
+
+def revenue_cagr(history: dict, end, years: int, max_age: int | None = None) -> float:
     """Compound annual growth of revenue over `years` fiscal years to `end`:
 
         CAGR = (R_end / R_(end - years)) ^ (1 / years) - 1
 
-    NaN when either year is missing or a revenue is not positive."""
+    NaN when either year is missing or a revenue is not positive. With
+    `max_age`, also NaN when the last fiscal year with revenue is more than
+    that many days before `end`: the company has since moved to a concept
+    this project doesn't read, and older growth says little about today."""
     if not history or end is None:
         return np.nan
     ends = sorted(history)
@@ -415,6 +491,8 @@ def revenue_cagr(history: dict, end, years: int) -> float:
     if not last:
         return np.nan
     e1 = last[-1]
+    if max_age is not None and (end - e1).days > max_age:
+        return np.nan
     target = e1 - pd.Timedelta(days=years * YEAR)
     first = [e for e in ends if abs((e - target).days) <= 20]
     if not first:

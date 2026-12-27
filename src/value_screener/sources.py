@@ -2,13 +2,18 @@
 
 Sources
     iShares          holdings feed behind ishares.com's holdings table (universe.py)
+    State Street     daily holdings workbook of its FTSE All-Share fund (universe.py)
     SEC EDGAR        https://www.sec.gov/files/company_tickers_exchange.json
                      https://data.sec.gov/api/xbrl/companyfacts/CIK##########.json
+                     https://www.sec.gov/Archives/edgar/daily-index/ (who filed what each day)
                      The SEC asks every program to name itself with a contact
                      email in the User-Agent header; set SEC_USER_AGENT, for
                      example "Jane Doe jane@example.com".
     filings.xbrl.org https://filings.xbrl.org/indexes/filings-YYYY.json (yearly
-                     indexes by period end) and each report's xBRL-JSON
+                     indexes by period end) and each report's xBRL-JSON. Its
+                     API page asks programs to give a contact link in the
+                     User-Agent header and to download an index again only
+                     when it has changed.
     GLEIF            https://api.gleif.org/api/v1/lei-records?filter[isin]=...
     FRED             10-year government bond yields (API with FRED_API_KEY, else the graph download)
     Damodaran        implied ERP by month and the country risk workbook
@@ -17,11 +22,15 @@ Sources
 
 from __future__ import annotations
 
+import datetime as dt
 import gzip
 import io
 import json
 import os
+import pathlib
+import re
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -32,6 +41,8 @@ import pandas as pd
 RETRY_STATUS = {429, 500, 502, 503, 504}
 BROWSER = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
            "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+# filings.xbrl.org and FRED turn away a script that says it is a browser.
+AGENT = {"User-Agent": "global-value-screener (+https://github.com/sswnair/global-value-screener)"}
 
 
 def _context() -> ssl.SSLContext:
@@ -42,8 +53,10 @@ def _context() -> ssl.SSLContext:
         return ssl.create_default_context()
 
 
-def get(url: str, headers: dict | None = None, tries: int = 3, timeout: float = 60.0, pause: float = 2.0) -> bytes:
+def get(url: str, headers: dict | None = None, tries: int = 3, timeout: float = 60.0, pause: float = 2.0,
+        answer: dict | None = None) -> bytes:
     """GET a URL and return the body, trying again on a busy or failing server.
+    The answer's headers are added to `answer` when it is given.
 
     Raises urllib.error.HTTPError for a status that is not worth repeating
     (such as 404), and RuntimeError after the last try.
@@ -57,6 +70,8 @@ def get(url: str, headers: dict | None = None, tries: int = 3, timeout: float = 
                 body = resp.read()
                 if resp.headers.get("Content-Encoding") == "gzip":
                     body = gzip.decompress(body)
+                if answer is not None:
+                    answer.update(resp.headers.items())
                 return body
         except urllib.error.HTTPError as exc:
             if exc.code not in RETRY_STATUS:
@@ -88,11 +103,29 @@ def sec_headers() -> dict:
 # iShares
 # ---------------------------------------------------------------------------
 
-def ishares_holdings(product_id: int, as_of: str | None = None) -> str:
+def ishares_holdings(product_id: int, as_of: str | None = None, site: str = "ch") -> str:
     from .universe import feed_url, parse_feed
-    text = get(feed_url(product_id, as_of)).decode("utf-8")
+    text = get(feed_url(product_id, as_of, site)).decode("utf-8")
     parse_feed(text, str(product_id))  # checked before it is kept
     return text
+
+
+# ---------------------------------------------------------------------------
+# State Street
+# ---------------------------------------------------------------------------
+
+ALL_SHARE = ("https://www.ssga.com/uk/en_gb/institutional/library-content/products/fund-data/etfs/emea/"
+             "holdings-daily-emea-en-spyf-gy.xlsx")
+
+
+def all_share_holdings() -> bytes:
+    """The daily holdings workbook of State Street's FTSE All-Share fund."""
+    from .universe import parse_all_share
+    data = get(ALL_SHARE)
+    _, stocks = parse_all_share(data)  # checked before it is kept
+    if len(stocks) < 300:
+        raise ValueError(f"State Street's holdings workbook lists only {len(stocks)} stocks")
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -114,6 +147,63 @@ def sec_companyfacts(cik: int) -> dict:
     return doc
 
 
+class Pace:
+    """Spaces out requests from several threads: at least `gap` seconds
+    between one start and the next."""
+
+    def __init__(self, gap: float):
+        self.gap, self.next, self.lock = gap, 0.0, threading.Lock()
+
+    def wait(self) -> None:
+        with self.lock:
+            now = time.monotonic()
+            start = max(now, self.next)
+            self.next = start + self.gap
+        time.sleep(max(0.0, start - now))
+
+
+ACCOUNT_FORMS = {"10-K", "10-Q", "10-KT", "10-QT", "20-F", "40-F"}
+EDGAR_DAILY = "https://www.sec.gov/Archives/edgar/daily-index"
+
+
+def sec_index_days(start: dt.date, end: dt.date) -> list[dt.date]:
+    """The days from start to end for which EDGAR has published an index of
+    the day's filings (none for weekends and holidays)."""
+    days = []
+    span = {(start + dt.timedelta(days=n)) for n in range((end - start).days + 1)}
+    for year, quarter in sorted({(d.year, (d.month - 1) // 3 + 1) for d in span}):
+        try:
+            doc = json.loads(get(f"{EDGAR_DAILY}/{year}/QTR{quarter}/index.json", sec_headers()))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:         # the first days of a quarter, before its first index
+                continue
+            raise
+        for item in doc["directory"]["item"]:
+            m = re.fullmatch(r"master\.(\d{8})\.idx", item["name"])
+            if m:
+                day = dt.datetime.strptime(m.group(1), "%Y%m%d").date()
+                if start <= day <= end:
+                    days.append(day)
+    return sorted(days)
+
+
+def parse_master_index(text: str) -> set[int]:
+    """The CIKs with an annual or quarterly report (or an amendment to one) in
+    one of EDGAR's daily master indexes: lines of CIK|name|form|date|file."""
+    out = set()
+    for line in text.splitlines():
+        parts = line.split("|")
+        if len(parts) == 5 and parts[0].isdigit() and parts[2].removesuffix("/A") in ACCOUNT_FORMS:
+            out.add(int(parts[0]))
+    return out
+
+
+def sec_filers(day: dt.date) -> set[int]:
+    """The CIKs that filed an annual or quarterly report on a day."""
+    url = f"{EDGAR_DAILY}/{day.year}/QTR{(day.month - 1) // 3 + 1}/master.{day:%Y%m%d}.idx"
+    return parse_master_index(get(url, sec_headers()).decode("latin-1"))
+
+
 # ---------------------------------------------------------------------------
 # filings.xbrl.org and GLEIF
 # ---------------------------------------------------------------------------
@@ -121,21 +211,39 @@ def sec_companyfacts(cik: int) -> dict:
 XBRL_ORG = "https://filings.xbrl.org"
 
 
-def filings_index(year: int) -> list[list]:
+def filings_index(year: int, folder: pathlib.Path | None = None) -> list[list]:
     """The year's filing index as rows of [lei, period_end, country, published,
-    date_added, json_url, error_count, fxo_id]."""
-    doc = json.loads(get(f"{XBRL_ORG}/indexes/filings-{year}.json", timeout=180))
+    date_added, json_url, error_count, fxo_id]. With a folder, the rows are
+    kept there: the file is only downloaded again when it has changed, and
+    the kept rows are used when the site doesn't answer."""
+    path = folder / f"filings-{year}.json" if folder is not None else None
+    kept = json.loads(path.read_text()) if path is not None and path.exists() else None
+    headers, answer = dict(AGENT), {}
+    if kept and kept["last_modified"]:
+        headers["If-Modified-Since"] = kept["last_modified"]
+    try:
+        doc = json.loads(get(f"{XBRL_ORG}/indexes/filings-{year}.json", headers, timeout=90, pause=10, answer=answer))
+    except Exception as exc:
+        if kept:                          # not changed (304), or no answer
+            return kept["rows"]
+        if getattr(exc, "code", None) == 404:   # no filing for that year yet
+            return []
+        raise
     rows = []
     for d in doc.get("data", []):
         a = d.get("attributes", {})
         fxo = a.get("fxo_id") or ""
         rows.append([fxo.split("-")[0], a.get("period_end"), a.get("country"), a.get("published"),
                      a.get("date_added"), a.get("json_url"), a.get("error_count"), fxo])
+    if path is not None:
+        folder.mkdir(parents=True, exist_ok=True)
+        modified = {k.lower(): v for k, v in answer.items()}.get("last-modified")
+        path.write_text(json.dumps({"last_modified": modified, "rows": rows}, separators=(",", ":")))
     return rows
 
 
 def xbrl_json(path: str) -> dict:
-    doc = json.loads(get(XBRL_ORG + path, timeout=180))
+    doc = json.loads(get(XBRL_ORG + urllib.parse.quote(path), AGENT, timeout=90, pause=10))    # some file names have spaces
     if "facts" not in doc:
         raise ValueError(f"{path}: not an xBRL-JSON report")
     return doc
@@ -163,7 +271,7 @@ def fred_series(series: str) -> pd.Series:
         obs = pd.DataFrame(doc["observations"])
         s = pd.Series(pd.to_numeric(obs["value"], errors="coerce").values, index=pd.to_datetime(obs["date"]))
     else:
-        text = get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series}").decode("utf-8")
+        text = get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series}", AGENT).decode("utf-8")
         frame = pd.read_csv(io.StringIO(text))
         if frame.shape[1] != 2 or frame.columns[1] != series:
             raise ValueError(f"FRED sent no {series} file")
@@ -199,6 +307,16 @@ def damodaran_country_risk() -> tuple[bytes, str, str]:
 # ---------------------------------------------------------------------------
 # Yahoo Finance
 # ---------------------------------------------------------------------------
+
+def yahoo_london(isin: str) -> str | None:
+    """The Yahoo symbol of the London listing with this ISIN, or None."""
+    import yfinance as yf
+    for quote in yf.Search(isin, max_results=8, news_count=0).quotes:
+        symbol = str(quote.get("symbol", ""))
+        if symbol.endswith(".L"):
+            return symbol
+    return None
+
 
 def yahoo_prices(symbols: list[str], start: str, interval: str = "1mo") -> dict[str, pd.DataFrame]:
     """Closes from Yahoo Finance through yfinance: {"close": split-adjusted,

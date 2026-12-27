@@ -4,6 +4,8 @@
 
 Finds undervalued stocks in the S&P 500, FTSE 100 and STOXX Europe 600 every weekday, from the companies' own filed accounts and the day's prices. A cheap stock only makes the list if its earnings look sound and its price asks for less growth than the company has delivered. Everything is real: iShares' daily fund holdings for the members and prices, SEC and ESEF filings for the accounts, Yahoo Finance for returns, and FRED and Aswath Damodaran's data for the cost of capital.
 
+The same screen also runs on small companies, in the Russell 2000, the FTSE SmallCap and the MSCI Europe Small Cap: see [the small cap screen](#the-small-cap-screen).
+
 ## What it does
 
 - Reads the daily holdings of three iShares funds (CSPX, ISF and EXSA) for each index's members, sectors, countries and closing prices, and combines a company's share classes.
@@ -26,6 +28,10 @@ export SEC_USER_AGENT="Your Name your.email@example.com"
 value-screener download          # today's data into data/cache/
 value-screener run               # screen, test past picks, write output/
 value-screener run --sample      # offline, on the December 18, 2026 inputs in data/sample
+
+value-screener download --universe small       # the small caps
+value-screener run --universe small            # their report, in output/small/
+value-screener run --universe small --sample   # offline, on the December 24, 2026 inputs in data/sample/small
 ```
 
 The SEC asks every program that downloads from EDGAR to name itself with a contact email, so `download` stops without `SEC_USER_AGENT`. With a free FRED API key in `FRED_API_KEY` the yields come from FRED's API; without one, from FRED's graph download. The first `download` also fetches every iShares month end since 2014 for the test, so it takes longer than later ones; those files stay in the cache. Monthly prices start in November 2009, so that the first month end of the test has five years of returns for its betas.
@@ -72,6 +78,41 @@ The quality and growth checks did not add to plain cheapness: the picks returned
 
 ![Return a year by value score fifth](docs/quintiles.svg)
 
+## The small cap screen
+
+`--universe small` runs the same checks and formulas on small companies. The members and prices come from the holdings of index funds:
+
+- **Russell 2000:** iShares Russell 2000 ETF (IWM). Lines left over from takeovers, such as contingent value rights and warrants, are dropped.
+- **MSCI Europe Small Cap:** iShares MSCI Europe Small Cap UCITS ETF (ESCE).
+- **FTSE SmallCap:** no fund follows it on its own. The FTSE All-Share is the FTSE 100, the FTSE 250 and the FTSE SmallCap put together, so the screen takes State Street's FTSE All-Share fund (SPYF) and removes the stocks in iShares' FTSE 100 and FTSE 250 funds (ISF and MIDD).
+
+Each index is ranked on its own, so a small company is compared only with small companies in the same market. [Section 9 of docs/formulas.md](docs/formulas.md#9-the-small-cap-screen) lists the few conventions that differ from the large caps'.
+
+About 2,000 US companies are too many to download every day. The repository keeps five years of their figures in `data/panel`. `download --universe small` reads EDGAR's daily index to see who has filed an annual or quarterly report since, and fetches only those. European reports work the same way, from filings.xbrl.org's yearly indexes: the latest report of each company and the one two years before, which together give four years of revenue. Yahoo's monthly prices are read once a month, and in between only for new members.
+
+**Results on December 24, 2026**, from accounts filed by then, returns to November 2026, the 10-year Treasury at 5.02% and Damodaran's implied equity risk premium of 3.97% for December:
+
+| | Russell 2000 | FTSE SmallCap | MSCI Europe Small Cap |
+|---|---|---|---|
+| Companies | 1,951 | 82 | 811 |
+| Scored | 1,763 | 64 | 489 |
+| Index weight scored | 93.5% | 73.1% | 60.7% |
+| Cheap for the sector | 132 | 3 | 52 |
+| Sound accounts too | 93 | 2 | 45 |
+| Pass every check | 68 | 1 | 24 |
+
+The Russell 2000 picks are mostly in health care (19), financials (18) and consumer discretionary (11). The largest are PBF Energy ($7.2bn), Bread Financial, Par Pacific and SkyWest, and half are worth less than $1.0bn. In Europe 7 are British, 5 Norwegian and 4 French, led by Wallenius Wilhelmsen ($7.3bn), JD Sports Fashion and Sopra Steria. Future plc is the only one in the FTSE SmallCap. For the median Russell 2000 pick outside financials, the price implies free cash flow shrinking 12.9% a year for ten years, against revenue growth of 1.7% a year over the last three.
+
+![Growth the price asks for, against growth delivered, for cheap and sound Russell 2000 stocks](docs/growth_small_us.svg)
+
+**What is missing.** In Europe 192 companies have no report on filings.xbrl.org (21.9% of the index), most of them German or Swiss, and the latest report of 75 more is too old (10.4%). In the Russell 2000, 76 companies don't have figures for two of the four yields, mostly because they are newly listed (1.7%), 44 give no share count for the company as a whole (2.3%), the market cap of 38 doesn't fit their index weight (0.6%), and the accounts of 19 are too old (1.4%). State Street's fund doesn't hold every member: the FTSE SmallCap had 174 on November 30, 2026, and about 30 of the smallest are not in it. Of the others, 61 are investment trusts, which the screen leaves out.
+
+**Debt.** Small companies tag their borrowings in many ways, and some of them this project can't read. 64 companies pay more interest than the debt in their filings explains. They are scored on their other yields, but they can't be picks.
+
+**One-off gains.** The yields use the last twelve months as reported, so one large payment can make a small company look cheap. Nurix Therapeutics booked $653m of license revenue from Roche in one quarter, and Onity Group released $120m of a tax allowance. Neither would pass without it.
+
+**No test of past picks.** Small companies are often bought or delisted, and free price data drops them. A test on the ones that are left would miss many of the stocks the screen would have held.
+
 ## How the code is organized
 
 ```
@@ -88,11 +129,12 @@ src/value_screener/
   backtest.py     the monthly test, portfolio returns and statistics
   sources.py      downloads, each checked before it is kept
   pipeline.py     the cache and the sample, read into one set of inputs
+  small.py        the same for the small caps: their members, filings, prices and sample
   report.py       the HTML report with inline SVG charts, CSV files and summary.json
   cli.py          the command line
 data/reference/   ISIN to LEI, European SEC filers, past S&P 500 members' CIKs
 data/panel/       SEC and ESEF facts
-data/sample/      the December 18, 2026 inputs for --sample
+data/sample/      the December 18, 2026 inputs for --sample (small/: December 24, 2026, for the small caps)
 docs/formulas.md  every formula and convention, with worked examples
 scripts/          figures, the offline sample, past members' CIKs, the ISIN to LEI table, the ESEF panel
 ```
@@ -102,7 +144,8 @@ The finance is in pure functions with no file or network access. `docs/formulas.
 ## Sources
 
 - iShares Core S&P 500 UCITS ETF (CSPX), iShares Core FTSE 100 UCITS ETF (ISF) and iShares STOXX Europe 600 UCITS ETF (DE) (EXSA): daily holdings, from the product pages at https://www.ishares.com/ch/individual/en/products/253743/, /251795/ and /251931/
-- SEC EDGAR: company facts API (https://data.sec.gov/api/xbrl/companyfacts/), submissions API, company tickers file (https://www.sec.gov/files/company_tickers_exchange.json)
+- For the small caps: iShares Russell 2000 ETF (IWM, https://www.ishares.com/us/products/239710/ishares-russell-2000-etf), iShares MSCI Europe Small Cap UCITS ETF (ESCE) and iShares FTSE 250 UCITS ETF (MIDD), at /348766/ and /251796/ on the same Swiss site, and State Street SPDR FTSE UK All Share UCITS ETF (SPYF, https://www.ssga.com/uk/en_gb/institutional/etfs/state-street-spdr-ftse-uk-all-share-ucits-etf-acc-spyf-gy)
+- SEC EDGAR: company facts API (https://data.sec.gov/api/xbrl/companyfacts/), submissions API, company tickers file (https://www.sec.gov/files/company_tickers_exchange.json), daily indexes (https://www.sec.gov/Archives/edgar/daily-index/)
 - XBRL International, filings.xbrl.org: ESEF and UKSEF annual reports in xBRL-JSON (https://filings.xbrl.org)
 - GLEIF LEI records by ISIN: https://api.gleif.org/api/v1/lei-records
 - Yahoo Finance monthly prices and exchange rates, through yfinance
@@ -134,6 +177,8 @@ pytest
 ```
 
 The tests run offline in a few seconds. Every formula has a test worked by hand: TTM from Coca-Cola's real 10-Q and 10-K figures, the point-in-time rule, revenue CAGR from Apple's filings, Rentokil's change of reporting currency, a capital spending line that is only part of Delta's total, a new registrant (ExxonMobil Holdings) with too few figures, market cap and EV, the yields, percentiles and value score, Blume's beta, CAPM, WACC, the two-stage DCF and its inverse, the implied ROE, the Piotroski and Beneish scores (with indices filled), the quality filter, exchange-rate conversion of returns, the listing check across a split, the month alignment of the test, the portfolio statistics and the Newey-West t-stat. Damodaran's workbooks are read in both Excel date systems, and the panels round-trip.
+
+For the small caps they cover the FTSE SmallCap worked out from the fund files, which filings and reports a run asks for, interim reports, total equity less minority interest (Helmerich & Payne), borrowings by type (Lifetime Brands), interest that the debt doesn't explain (Grifols), and a share consolidation that Yahoo hasn't adjusted for (DIA).
 
 ---
 

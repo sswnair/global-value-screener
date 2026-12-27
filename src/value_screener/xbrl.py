@@ -42,6 +42,9 @@ class Item:
               line has split the item, and its total is then unknown.
     lines     US GAAP concepts for other lines of the item, read only to spot
               a split (see partial)
+    combine   "sum": each concept is a separate line and the item is their sum;
+              "max": the item is the largest of them
+    small_caps  read for the small cap screen only
     """
     name: str
     kind: str
@@ -54,6 +57,16 @@ class Item:
     extension: str = ""  # regex on a company-specific concept's name, tried last
     partial: tuple[str, ...] = ()
     lines: tuple[str, ...] = ()
+    combine: str = ""
+    small_caps: bool = False
+
+
+def _own_debt(side: str) -> str:
+    """The names companies make up for a borrowing line on one side of the
+    balance sheet, such as LongTermBorrowingsAndNonCurrentLeaseLiabilities."""
+    return (r"^(?i:(?!\w*(?:noninterest|receivable|derivative|warehoused|loansto|leaseliabilitiesto|acquired|deposits|debtor|"
+            r"prepaid|accruedexpenses))(?=\w*(?:borrowing|interestbearing|debt|loan|bond|debenture|creditinstitution|financing))"
+            rf"(?:total|other)?(?:interestbearing)?(?:{side})\w*)$")
 
 
 ITEMS = (
@@ -140,6 +153,40 @@ ITEMS = (
          ifrs=("CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings", "CurrentPortionOfNoncurrentBorrowings",
                "ShorttermBorrowings", "CurrentBorrowings")),
     Item("short_borrowings", "instant", us_gaap=("ShortTermBorrowings", "CommercialPaper"), ifrs=()),
+    # Borrowings by type, which many small companies give instead of the lines above (fundamentals.small_cap_debt).
+    Item("debt_types_noncurrent", "instant",
+         us_gaap=("LongTermLineOfCredit", "LongTermNotesPayable", "SeniorLongTermNotes", "ConvertibleDebtNoncurrent",
+                  "ConvertibleLongTermNotesPayable", "SecuredLongTermDebt", "UnsecuredLongTermDebt", "LongTermLoansPayable",
+                  "LongTermLoansFromBank", "NotesPayableToBankNoncurrent", "LongTermNotesAndLoans", "MediumtermNotesNoncurrent",
+                  "OtherLongTermDebtNoncurrent"),
+         ifrs=("NoncurrentPortionOfNoncurrentLoansReceived", "NoncurrentPortionOfNoncurrentBondsIssued",
+               "NoncurrentPortionOfNoncurrentNotesAndDebenturesIssued", "NoncurrentPortionOfNoncurrentCommercialPapersIssued",
+               "NoncurrentPortionOfNoncurrentSecuredBankLoansReceived",
+               "NoncurrentPortionOfNoncurrentUnsecuredBankLoansReceived", "NoncurrentPortionOfOtherNoncurrentBorrowings"),
+         extension=_own_debt("noncurrent|longterm"), combine="sum", small_caps=True),
+    Item("debt_types_current", "instant",
+         us_gaap=("LinesOfCreditCurrent", "NotesPayableCurrent", "SeniorNotesCurrent", "ConvertibleDebtCurrent",
+                  "ConvertibleNotesPayableCurrent", "SecuredDebtCurrent", "UnsecuredDebtCurrent", "LoansPayableCurrent",
+                  "LoansPayableToBankCurrent", "NotesPayableToBankCurrent", "ShortTermBankLoansAndNotesPayable",
+                  "WarehouseAgreementBorrowings", "BridgeLoan", "OtherNotesPayableCurrent", "OtherLoansPayableCurrent",
+                  "OtherShortTermBorrowings", "OtherLongTermDebtCurrent"),
+         ifrs=("CurrentLoansReceivedAndCurrentPortionOfNoncurrentLoansReceived",
+               "CurrentBondsIssuedAndCurrentPortionOfNoncurrentBondsIssued",
+               "CurrentNotesAndDebenturesIssuedAndCurrentPortionOfNoncurrentNotesAndDebenturesIssued",
+               "CurrentCommercialPapersIssuedAndCurrentPortionOfNoncurrentCommercialPapersIssued",
+               "CurrentSecuredBankLoansReceivedAndCurrentPortionOfNoncurrentSecuredBankLoansReceived",
+               "CurrentUnsecuredBankLoansReceivedAndCurrentPortionOfNoncurrentUnsecuredBankLoansReceived",
+               "OtherCurrentBorrowingsAndCurrentPortionOfOtherNoncurrentBorrowings"),
+         extension=_own_debt("current|shortterm"), combine="sum", small_caps=True),
+    Item("debt_types_total", "instant",
+         us_gaap=("DebtAndCapitalLeaseObligations", "NotesAndLoansPayable", "NotesPayable", "SeniorNotes", "ConvertibleDebt",
+                  "ConvertibleNotesPayable", "SecuredDebt", "UnsecuredDebt", "LoansPayable", "LineOfCredit",
+                  "OtherLongTermDebt", "OtherNotesPayable", "OtherLoansPayable"),
+         combine="max", small_caps=True),
+    Item("financial_noncurrent", "instant",
+         ifrs=("NoncurrentFinancialLiabilities", "OtherNoncurrentFinancialLiabilities"), small_caps=True),
+    Item("financial_current", "instant",
+         ifrs=("CurrentFinancialLiabilities", "OtherCurrentFinancialLiabilities"), small_caps=True),
     Item("lease_liabilities", "instant",
          us_gaap=("FinanceLeaseLiability",),
          ifrs=("LeaseLiabilities",)),
@@ -148,6 +195,8 @@ ITEMS = (
     Item("equity", "instant",
          us_gaap=("StockholdersEquity",),
          ifrs=("EquityAttributableToOwnersOfParent", "Equity")),
+    Item("equity_total", "instant",     # with minority interest; many small companies give only this
+         us_gaap=("StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",), small_caps=True),
     Item("minority_interest", "instant",
          us_gaap=("MinorityInterest",), ifrs=("NoncontrollingInterests",)),
     Item("shares_outstanding", "instant",
@@ -159,17 +208,24 @@ ITEMS = (
 FACT_COLUMNS = ["taxonomy", "concept", "unit", "start", "end", "value", "filed", "form", "accn"]
 
 
-def wanted_concepts() -> dict[str, set[str]]:
+def wanted_concepts(small_caps: bool = False) -> dict[str, set[str]]:
     """Every concept any line item uses, by taxonomy."""
     out: dict[str, set[str]] = {"us-gaap": set(), "ifrs-full": set(), "dei": set()}
     for item in ITEMS:
+        if item.small_caps and not small_caps:
+            continue
         out["us-gaap"].update(item.us_gaap + item.partial + item.lines)
         out["ifrs-full"].update(item.ifrs)
         out["dei"].update(item.dei)
     return out
 
 
-EXTENSION = re.compile("|".join(f"(?:{i.extension})" for i in ITEMS if i.extension))
+def own_concepts(small_caps: bool = False) -> re.Pattern:
+    """The names of companies' own concepts that a line item reads."""
+    return re.compile("|".join(f"(?:{i.extension})" for i in ITEMS if i.extension and (small_caps or not i.small_caps)))
+
+
+EXTENSION = own_concepts()
 
 
 # ---------------------------------------------------------------------------
@@ -223,7 +279,8 @@ def parse_period(text: str) -> tuple[pd.Timestamp | None, pd.Timestamp]:
     return None, pd.Timestamp(text[:10]) - pd.Timedelta(days=1)
 
 
-def parse_xbrl_json(doc: dict | str, filed: str, accn: str = "", concepts: dict[str, set[str]] | None = None) -> pd.DataFrame:
+def parse_xbrl_json(doc: dict | str, filed: str, accn: str = "", concepts: dict[str, set[str]] | None = None,
+                    own: re.Pattern = EXTENSION) -> pd.DataFrame:
     """The facts of one ESEF or UKSEF report from its xBRL-JSON.
 
     Facts with any dimension beyond concept, entity, period, unit and
@@ -242,7 +299,7 @@ def parse_xbrl_json(doc: dict | str, filed: str, accn: str = "", concepts: dict[
         if set(dims) - PLAIN_DIMENSIONS or ":" not in qname:
             continue
         prefix, local = qname.split(":", 1)
-        if qname not in wanted and (prefix in standard or not EXTENSION.match(local)):
+        if qname not in wanted and (prefix in standard or not own.match(local)):
             continue
         try:
             value = float(fact["value"])

@@ -32,9 +32,10 @@ import pandas as pd
 
 from . import quality, riskpremium, valuation
 from .fundamentals import CompanyFacts, Snapshot, revenue_cagr
-from .universe import FUND_NAME, FUNDS
+from .universe import ALL_FUNDS, FUND_NAME, SMALL_FUNDS, funds_of
 
-RIGHTS = re.compile(r"RIGHTS|DERECHOS|SUBSCRIPTION|PAID SUBS|\bCVR\b|WARRANT", re.I)
+# Whole words, because of BrightSpire Capital; and CVR Energy is a refiner.
+RIGHTS = re.compile(r"\bRIGHTS\b|DERECHOS|SUBSCRIPTION|PAID SUBS|\bCVR\b(?! ENERGY)|WARRANT", re.I)
 
 VALUE_CUTOFF = 0.8             # value score needed for a pick
 TERMINAL_GROWTH_CAP = 0.03     # long-run growth: the risk-free rate, at most 3%
@@ -44,6 +45,16 @@ STALE_DAYS = {"TTM": 250, "FY": 550}   # oldest period end allowed: about 8 mont
 # median: outside these bands the share count is likely misread.
 MCAP_BAND = {"US": (0.5, 3.0), "Europe": (0.35, 8.0)}
 MAIN_FUND = {"US": "CSPX", "Europe": "EXSA"}
+# Small caps more often have a founder or a parent with most of the shares, and
+# index weights count only the shares that trade, so their bands are wider.
+SMALL_MCAP_BAND = {"US": (0.4, 6.0), "UK": (0.35, 8.0), "Europe": (0.35, 8.0)}
+SMALL_MAIN_FUND = {info["region"]: name for name, info in SMALL_FUNDS.items()}
+SMALL_GROWTH_AGE = 380         # days: delivered growth must run to the last fiscal year before the latest quarter
+# When a small cap's interest says it has more debt than was read (debt_in_doubt).
+# Interest of 0.5% of the market cap means debt of 5% to 10% of it, at rates of 5% to 10%.
+MIN_INTEREST = 0.005
+MAX_INTEREST_RATE = 0.25
+DEBT_NOTE = "pays more interest than the debt in its filings explains"
 
 
 def normalize_ticker(ticker) -> str:
@@ -83,8 +94,8 @@ class Links:
         or ("isin:...", "") when no source covers the line."""
         if isin in self.isin_cik:
             return f"cik:{self.isin_cik[isin]}", "SEC"
-        if fund == "CSPX":
-            cik = self.ticker_cik.get(normalize_ticker(ticker))
+        if ALL_FUNDS[fund]["region"] == "US":
+            cik = self.ticker_cik.get(normalize_ticker(ticker)) if isinstance(ticker, str) else None
             return (f"cik:{cik}", "SEC") if cik else (f"isin:{isin}", "")
         if isin in self.foreign_cik:
             return f"cik:{self.foreign_cik[isin]}", "SEC"
@@ -97,12 +108,12 @@ def company_table(lines: pd.DataFrame, links: Links) -> pd.DataFrame:
     """One row per company: the line with the largest weight gives the name,
     ticker, sector, country, trading currency and price; weights are summed
     over a company's share classes within each fund."""
-    lines = lines.copy()
-    lines["price_currency"] = lines["fund"].map(lambda f: FUNDS[f]["currency"])
+    lines, funds = lines.copy(), funds_of(lines)
+    lines["price_currency"] = lines["fund"].map(lambda f: funds[f]["currency"])
     keys = [links.key(i, t, f) for i, t, f in zip(lines["isin"], lines["ticker"], lines["fund"])]
     lines["key"] = [k for k, _ in keys]
     lines["source"] = [s for _, s in keys]
-    lines["region"] = np.where(lines["fund"] == "CSPX", "US", "Europe")
+    lines["region"] = lines["fund"].map(lambda f: funds[f]["region"])
     # A European company that is also in the S&P 500 (none today) would be
     # two rows: one per region.
     lines["company"] = lines["region"] + "|" + lines["key"]
@@ -112,7 +123,7 @@ def company_table(lines: pd.DataFrame, links: Links) -> pd.DataFrame:
     tickers = lines.groupby("company")["ticker"].agg(lambda s: " / ".join(dict.fromkeys(str(x) for x in s)))
     out["tickers"] = tickers.reindex(out.index)
     out["lines"] = lines.groupby("company").size().reindex(out.index)
-    for fund in FUNDS:
+    for fund in funds:
         w = lines[lines["fund"] == fund].groupby("company")["weight"].sum()
         out[f"weight_{fund.lower()}"] = w.reindex(out.index)
         out[f"in_{fund.lower()}"] = out[f"weight_{fund.lower()}"].notna()
@@ -127,10 +138,11 @@ def company_table(lines: pd.DataFrame, links: Links) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 def build_accounts(sec_facts: pd.DataFrame | None, esef_facts: pd.DataFrame | None,
-                   keys: set[str] | None = None) -> dict[str, CompanyFacts]:
+                   keys: set[str] | None = None, small_caps: bool = False) -> dict[str, CompanyFacts]:
     """CompanyFacts for every company key ("cik:N" or "lei:X") in the panels.
     SEC filers with 10-Q reports are read quarterly (TTM); everyone else
-    annually."""
+    annually. `small_caps` adds the lines that only the small cap screen
+    reads."""
     out = {}
     if sec_facts is not None and len(sec_facts):
         for cik, g in sec_facts.groupby("cik", sort=False):
@@ -138,14 +150,14 @@ def build_accounts(sec_facts: pd.DataFrame | None, esef_facts: pd.DataFrame | No
             if keys is not None and key not in keys:
                 continue
             quarterly = bool(g["form"].astype(str).str.startswith("10-Q").any())
-            out[key] = CompanyFacts(g.drop(columns=["cik"]).reset_index(drop=True), quarterly)
+            out[key] = CompanyFacts(g.drop(columns=["cik"]).reset_index(drop=True), quarterly, small_caps)
     if esef_facts is not None and len(esef_facts):
         for lei, g in esef_facts.groupby("lei", sort=False):
             key = f"lei:{lei}"
             if keys is not None and key not in keys:
                 continue
             cols = [c for c in g.columns if c not in ("lei", "report")]
-            out[key] = CompanyFacts(g[cols].reset_index(drop=True), quarterly=False)
+            out[key] = CompanyFacts(g[cols].reset_index(drop=True), quarterly=False, small_caps=small_caps)
     return out
 
 
@@ -176,7 +188,7 @@ class Market:
 # The screen
 # ---------------------------------------------------------------------------
 
-def _snapshot_row(snap: Snapshot | None) -> dict:
+def _snapshot_row(snap: Snapshot | None, growth_age: int | None = None) -> dict:
     if snap is None or snap.period_end is None:
         return {}
     cur, pri = snap.current, snap.prior
@@ -186,7 +198,7 @@ def _snapshot_row(snap: Snapshot | None) -> dict:
                reporting_currency=snap.currency)
     row["revenue_cagr"], row["growth_years"] = np.nan, np.nan
     for years in (GROWTH_YEARS, GROWTH_YEARS - 1):
-        g = revenue_cagr(snap.revenue_history, snap.period_end, years)
+        g = revenue_cagr(snap.revenue_history, snap.period_end, years, growth_age)
         if np.isfinite(g):
             row["revenue_cagr"], row["growth_years"] = g, years
             break
@@ -196,12 +208,12 @@ def _snapshot_row(snap: Snapshot | None) -> dict:
 def screen(table: pd.DataFrame, accounts: dict[str, CompanyFacts], market: Market, as_of) -> pd.DataFrame:
     """The full screen on `as_of` (see the module notes). `table` comes from
     company_table() with prices on that date."""
-    as_of = pd.Timestamp(as_of)
+    as_of, small = pd.Timestamp(as_of), funds_of(table) is SMALL_FUNDS
     rows = []
     for r in table.itertuples(index=False):
         snap = accounts[r.key].snapshot(as_of) if r.key in accounts else None
         row = r._asdict()
-        row.update(_snapshot_row(snap))
+        row.update(_snapshot_row(snap, SMALL_GROWTH_AGE if small else None))
         rows.append(row)
     out = pd.DataFrame(rows)
     for col in ("period_end", "available", "basis", "reporting_currency", "cur_net_income", "cur_shares_outstanding",
@@ -247,19 +259,27 @@ def screen(table: pd.DataFrame, accounts: dict[str, CompanyFacts], market: Marke
     out["market_cap_usd"] = out["price"] * out["cur_shares_outstanding"] * pd.Series(fx_usd, index=out.index)
     mark(out["fx_to_reporting"].isna() & (reason == ""), "no exchange rate for the reporting currency")
     out["mcap_check"] = np.nan
-    for region, fund in MAIN_FUND.items():
+    for region, fund in (SMALL_MAIN_FUND if small else MAIN_FUND).items():
         sel = (out["region"] == region) & (reason == "")
-        weight = out[f"weight_{fund.lower()}"].fillna(out["weight_isf"] if region == "Europe" else np.nan)
+        weight = out[f"weight_{fund.lower()}"]
+        if fund == "EXSA":              # a FTSE 100 company outside the STOXX 600
+            weight = weight.fillna(out["weight_isf"])
         per_point = out.loc[sel, "market_cap_eur"] / weight[sel]
         out.loc[sel, "mcap_check"] = per_point / per_point.median()
-        lo, hi = MCAP_BAND[region]
+        lo, hi = (SMALL_MCAP_BAND if small else MCAP_BAND)[region]
         bad = sel & ~out["mcap_check"].between(lo, hi)
         mark(bad, "market cap from the filings does not fit the index weight")
+
+    if small:
+        doubt = debt_in_doubt(out) & ~out["financial"] & (reason == "")
+        out["debt_note"] = np.where(doubt, DEBT_NOTE, "")
 
     # -- 4  value -----------------------------------------------------------------
     out["enterprise_value"] = [valuation.enterprise_value(m, d, c, mi) for m, d, c, mi in
                                zip(out["market_cap"], out.get("cur_debt", np.nan), out.get("cur_cash", np.nan),
                                    out.get("cur_minority_interest", np.nan))]
+    if small:
+        out["enterprise_value"] = out["enterprise_value"].where(out["debt_note"] == "")
     ylds = [valuation.yields({"net_income": ni, "equity": eq, "ebit": eb, "fcf": fc}, m, ev, fin)
             for ni, eq, eb, fc, m, ev, fin in zip(out["cur_net_income"], out["cur_equity"], out["cur_ebit"],
                                                   out["cur_fcf"], out["market_cap"], out["enterprise_value"],
@@ -299,7 +319,7 @@ def screen(table: pd.DataFrame, accounts: dict[str, CompanyFacts], market: Marke
         if col not in out:
             out[col] = np.nan
     out["accrual_flag"] = False
-    for region in ("US", "Europe"):
+    for region in out["region"].unique():
         sel = ok & (out["region"] == region) & ~out["financial"] & out["accruals"].notna()
         if sel.sum() >= 10:
             cut = out.loc[sel, "accruals"].quantile(0.9)
@@ -322,6 +342,24 @@ def screen(table: pd.DataFrame, accounts: dict[str, CompanyFacts], market: Marke
     out["pick"] = (ok & (out["value_score"] >= VALUE_CUTOFF) & out["quality_pass"]
                    & (out["valuation_check"] == "pass"))
     return out
+
+
+def debt_in_doubt(rows: pd.DataFrame) -> pd.Series:
+    """Whether a company pays too much interest for the debt its filings
+    show. Some of it is then tagged in a way this project can't read, so the
+    enterprise value is not known: no EBIT yield and no implied growth.
+
+        interest > 0.5% of the market cap, and
+        interest > 25% of the year's average borrowings (this balance sheet
+                   and the one a year before) + lease liabilities
+
+    The average keeps a company that has just paid off its debt."""
+    def col(name):
+        return rows[name] if name in rows else pd.Series(np.nan, index=rows.index)
+    debt, interest = col("cur_debt"), col("cur_interest_expense")
+    average = ((debt + col("pri_debt")) / 2).fillna(debt).fillna(0.0)
+    leases = col("cur_lease_liabilities").fillna(col("cur_lease_noncurrent").fillna(0.0) + col("cur_lease_current").fillna(0.0))
+    return (interest > MIN_INTEREST * rows["market_cap"]) & (interest > MAX_INTEREST_RATE * (average + leases))
 
 
 def reverse_dcf(r, market: Market, as_of) -> dict:
@@ -371,6 +409,9 @@ def reverse_dcf(r, market: Market, as_of) -> dict:
             out["valuation_check"] = "pass" if roe > implied else "fail"
         else:
             out["valuation_note"] = "no return on equity"
+        return out
+    if getattr(r, "debt_note", ""):
+        out["valuation_note"] = r.debt_note
         return out
     tax = valuation.tax_rate(getattr(r, "cur_income_tax", np.nan), getattr(r, "cur_pretax_income", np.nan))
     debt = getattr(r, "cur_debt", np.nan)
