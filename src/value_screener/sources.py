@@ -318,6 +318,29 @@ def yahoo_london(isin: str) -> str | None:
     return None
 
 
+YAHOO_ACCOUNTS = "https://query2.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/"
+# Yahoo is moving to codes, and some names already come back empty (yfinance keeps the list).
+YAHOO_CODES = {"EQ2CG_12M": "TotalRevenue", "EQBQ4_12M": "BasicEPS", "EQEZO_12M": "BasicAverageShares"}
+
+
+def yahoo_accounts(symbol: str, names: list[str]) -> list[tuple[str, str, str | None, float]]:
+    """(name, year end, currency, value) from Yahoo Finance's yearly accounts,
+    asked for through yfinance's connection."""
+    from yfinance.data import YfData
+    types = ",".join([f"annual{name}" for name in names] + list(YAHOO_CODES))
+    end = int(time.time()) + 86_400
+    doc = YfData().get_raw_json(f"{YAHOO_ACCOUNTS}{symbol}?symbol={symbol}&type={types}&period1=1483142400&period2={end}")
+    out = {}
+    for item in (doc.get("timeseries") or {}).get("result") or []:
+        for code, points in item.items():
+            name = YAHOO_CODES.get(code) or code.removeprefix("annual")
+            for p in points if code not in ("meta", "timestamp") else []:
+                value = (p or {}).get("reportedValue") or (p or {}).get("restatedValue") or {}
+                if "raw" in value and p.get("asOfDate") and (code not in YAHOO_CODES or (name, p["asOfDate"]) not in out):
+                    out[name, p["asOfDate"]] = (p.get("currencyCode"), float(value["raw"]))
+    return [(name, end, currency, value) for (name, end), (currency, value) in sorted(out.items())]
+
+
 def yahoo_prices(symbols: list[str], start: str, interval: str = "1mo") -> dict[str, pd.DataFrame]:
     """Closes from Yahoo Finance through yfinance: {"close": split-adjusted,
     "adjclose": split- and dividend-adjusted}, one column per symbol, by the

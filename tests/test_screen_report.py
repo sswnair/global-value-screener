@@ -126,3 +126,13 @@ def test_display_names():
     assert report.display_name("DELTA AIR LINES INC") == "Delta Air Lines"
     assert report.display_name("SAINSBURY(J) PLC") == "Sainsbury(J)"
     assert report.display_name("COGNIZANT TECHNOLOGY SOLUTIONS CLA") == "Cognizant Technology Solutions"
+    assert report.display_name("MERCEDES-BENZ GROUP N AG") == "Mercedes-Benz Group"
+    assert report.display_name("PAN AFRICAN RESOURCES PLC") == "Pan African Resources"
+
+
+def test_growth_beyond_the_scale_is_drawn_at_the_edge():
+    # December 18, 2026: Nvidia's revenue has doubled each year, and the large caps' chart ends at 40%.
+    rows = pd.DataFrame({"tickers": ["NVDA", "CMCSA"], "implied_growth": [0.141, -0.133], "revenue_cagr": [1.000, 0.006],
+                         "pick": [False, True]})
+    assert "(1 beyond the scale, drawn at the edge)" in report.growth_chart(rows, "Growth")
+    assert "beyond the scale" not in report.growth_chart(rows.iloc[1:], "Growth")

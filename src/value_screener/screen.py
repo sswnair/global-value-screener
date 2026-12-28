@@ -17,9 +17,9 @@ Steps
 
 A company is left out, with the reason recorded, when the screen can't value
 it fairly: closed-end funds, companies with no filings in the sources used
-(most German, Swiss and Finnish companies; see the README), accounts too old,
-or a market cap that does not fit the index weight (a sign of a share count
-the filings report in a way this project can't read).
+(most German and Swiss companies; see the README), accounts too old, or a
+market cap that does not fit the index weight (a sign of a share count the
+filings report in a way this project can't read).
 """
 
 from __future__ import annotations
@@ -40,6 +40,7 @@ RIGHTS = re.compile(r"\bRIGHTS\b|DERECHOS|SUBSCRIPTION|PAID SUBS|\bCVR\b(?! ENER
 VALUE_CUTOFF = 0.8             # value score needed for a pick
 TERMINAL_GROWTH_CAP = 0.03     # long-run growth: the risk-free rate, at most 3%
 GROWTH_YEARS = 3               # delivered growth: revenue CAGR over three fiscal years (two when only two are on file)
+GROWTH_AGE = 380               # days: it must run to the last fiscal year before the latest quarter
 STALE_DAYS = {"TTM": 250, "FY": 550}   # oldest period end allowed: about 8 months (TTM) or 18 months (annual)
 # A market cap from the filings, per point of index weight, against the fund's
 # median: outside these bands the share count is likely misread.
@@ -49,12 +50,13 @@ MAIN_FUND = {"US": "CSPX", "Europe": "EXSA"}
 # index weights count only the shares that trade, so their bands are wider.
 SMALL_MCAP_BAND = {"US": (0.4, 6.0), "UK": (0.35, 8.0), "Europe": (0.35, 8.0)}
 SMALL_MAIN_FUND = {info["region"]: name for name, info in SMALL_FUNDS.items()}
-SMALL_GROWTH_AGE = 380         # days: delivered growth must run to the last fiscal year before the latest quarter
-# When a small cap's interest says it has more debt than was read (debt_in_doubt).
+# When a company's interest says it has more debt than was read (debt_in_doubt).
 # Interest of 0.5% of the market cap means debt of 5% to 10% of it, at rates of 5% to 10%.
 MIN_INTEREST = 0.005
 MAX_INTEREST_RATE = 0.25
-DEBT_NOTE = "pays more interest than the debt in its filings explains"
+MAX_INTEREST_RATE_PART = 0.09  # when the filings show no borrowings, or only short-term ones
+DEBT_NOTE = "pays more interest than the debt in its accounts explains"
+NOT_COMPANIES = ("closed-end fund (trades on its net asset value)", "subscription rights line")
 
 
 def normalize_ticker(ticker) -> str:
@@ -138,11 +140,10 @@ def company_table(lines: pd.DataFrame, links: Links) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 def build_accounts(sec_facts: pd.DataFrame | None, esef_facts: pd.DataFrame | None,
-                   keys: set[str] | None = None, small_caps: bool = False) -> dict[str, CompanyFacts]:
+                   keys: set[str] | None = None) -> dict[str, CompanyFacts]:
     """CompanyFacts for every company key ("cik:N" or "lei:X") in the panels.
     SEC filers with 10-Q reports are read quarterly (TTM); everyone else
-    annually. `small_caps` adds the lines that only the small cap screen
-    reads."""
+    annually."""
     out = {}
     if sec_facts is not None and len(sec_facts):
         for cik, g in sec_facts.groupby("cik", sort=False):
@@ -150,14 +151,14 @@ def build_accounts(sec_facts: pd.DataFrame | None, esef_facts: pd.DataFrame | No
             if keys is not None and key not in keys:
                 continue
             quarterly = bool(g["form"].astype(str).str.startswith("10-Q").any())
-            out[key] = CompanyFacts(g.drop(columns=["cik"]).reset_index(drop=True), quarterly, small_caps)
+            out[key] = CompanyFacts(g.drop(columns=["cik"]).reset_index(drop=True), quarterly)
     if esef_facts is not None and len(esef_facts):
         for lei, g in esef_facts.groupby("lei", sort=False):
             key = f"lei:{lei}"
             if keys is not None and key not in keys:
                 continue
             cols = [c for c in g.columns if c not in ("lei", "report")]
-            out[key] = CompanyFacts(g[cols].reset_index(drop=True), quarterly=False, small_caps=small_caps)
+            out[key] = CompanyFacts(g[cols].reset_index(drop=True), quarterly=False)
     return out
 
 
@@ -188,7 +189,7 @@ class Market:
 # The screen
 # ---------------------------------------------------------------------------
 
-def _snapshot_row(snap: Snapshot | None, growth_age: int | None = None) -> dict:
+def _snapshot_row(snap: Snapshot | None) -> dict:
     if snap is None or snap.period_end is None:
         return {}
     cur, pri = snap.current, snap.prior
@@ -198,7 +199,7 @@ def _snapshot_row(snap: Snapshot | None, growth_age: int | None = None) -> dict:
                reporting_currency=snap.currency)
     row["revenue_cagr"], row["growth_years"] = np.nan, np.nan
     for years in (GROWTH_YEARS, GROWTH_YEARS - 1):
-        g = revenue_cagr(snap.revenue_history, snap.period_end, years, growth_age)
+        g = revenue_cagr(snap.revenue_history, snap.period_end, years, GROWTH_AGE)
         if np.isfinite(g):
             row["revenue_cagr"], row["growth_years"] = g, years
             break
@@ -213,11 +214,11 @@ def screen(table: pd.DataFrame, accounts: dict[str, CompanyFacts], market: Marke
     for r in table.itertuples(index=False):
         snap = accounts[r.key].snapshot(as_of) if r.key in accounts else None
         row = r._asdict()
-        row.update(_snapshot_row(snap, SMALL_GROWTH_AGE if small else None))
+        row.update(_snapshot_row(snap))
         rows.append(row)
     out = pd.DataFrame(rows)
     for col in ("period_end", "available", "basis", "reporting_currency", "cur_net_income", "cur_shares_outstanding",
-                "cur_current_assets"):
+                "cur_current_assets", "cur_equity", "cur_ebit", "cur_fcf", "cur_debt", "cur_cash", "cur_minority_interest"):
         if col not in out:
             out[col] = np.nan
     out["as_of"] = as_of
@@ -237,8 +238,8 @@ def screen(table: pd.DataFrame, accounts: dict[str, CompanyFacts], market: Marke
     age = (as_of - pd.to_datetime(out["period_end"])).dt.days
     limit = out["basis"].map(STALE_DAYS)
     have = out["key"].isin(list(accounts))
-    mark(out["closed_end_fund"], "closed-end fund (trades on its net asset value)")
-    mark(out["rights"], "subscription rights line")
+    mark(out["closed_end_fund"], NOT_COMPANIES[0])
+    mark(out["rights"], NOT_COMPANIES[1])
     mark(out["source"] == "", "no LEI or SEC filer to find its accounts")
     mark((out["source"] == "ESEF") & ~have, "no annual report on filings.xbrl.org")
     mark((out["source"] == "SEC") & ~have, "no XBRL facts at the SEC")
@@ -270,16 +271,13 @@ def screen(table: pd.DataFrame, accounts: dict[str, CompanyFacts], market: Marke
         bad = sel & ~out["mcap_check"].between(lo, hi)
         mark(bad, "market cap from the filings does not fit the index weight")
 
-    if small:
-        doubt = debt_in_doubt(out) & ~out["financial"] & (reason == "")
-        out["debt_note"] = np.where(doubt, DEBT_NOTE, "")
+    doubt = debt_in_doubt(out) & ~out["financial"] & (reason == "")
+    out["debt_note"] = np.where(doubt, DEBT_NOTE, "")
 
     # -- 4  value -----------------------------------------------------------------
     out["enterprise_value"] = [valuation.enterprise_value(m, d, c, mi) for m, d, c, mi in
-                               zip(out["market_cap"], out.get("cur_debt", np.nan), out.get("cur_cash", np.nan),
-                                   out.get("cur_minority_interest", np.nan))]
-    if small:
-        out["enterprise_value"] = out["enterprise_value"].where(out["debt_note"] == "")
+                               zip(out["market_cap"], out["cur_debt"], out["cur_cash"], out["cur_minority_interest"])]
+    out["enterprise_value"] = out["enterprise_value"].where(~doubt)
     ylds = [valuation.yields({"net_income": ni, "equity": eq, "ebit": eb, "fcf": fc}, m, ev, fin)
             for ni, eq, eb, fc, m, ev, fin in zip(out["cur_net_income"], out["cur_equity"], out["cur_ebit"],
                                                   out["cur_fcf"], out["market_cap"], out["enterprise_value"],
@@ -353,13 +351,19 @@ def debt_in_doubt(rows: pd.DataFrame) -> pd.Series:
         interest > 25% of the year's average borrowings (this balance sheet
                    and the one a year before) + lease liabilities
 
-    The average keeps a company that has just paid off its debt."""
+    The limit is 9% when the filings show no borrowings at all or only
+    short-term ones, because the long-term ones are then probably missing.
+    The average keeps a company that has just paid off its debt. Interest is
+    the expense, else the interest paid, else the net interest cost."""
     def col(name):
         return rows[name] if name in rows else pd.Series(np.nan, index=rows.index)
-    debt, interest = col("cur_debt"), col("cur_interest_expense")
+    debt = col("cur_debt")
+    interest = col("cur_interest_expense").fillna(col("cur_interest_paid")).fillna(-col("cur_interest_net"))
     average = ((debt + col("pri_debt")) / 2).fillna(debt).fillna(0.0)
     leases = col("cur_lease_liabilities").fillna(col("cur_lease_noncurrent").fillna(0.0) + col("cur_lease_current").fillna(0.0))
-    return (interest > MIN_INTEREST * rows["market_cap"]) & (interest > MAX_INTEREST_RATE * (average + leases))
+    part = (debt != 0) & ~(col("cur_debt_noncurrent") > 0) & ~(col("cur_debt_total") > 0)
+    limit = part.map({True: MAX_INTEREST_RATE_PART, False: MAX_INTEREST_RATE})
+    return (interest > MIN_INTEREST * rows["market_cap"]) & (interest > limit * (average + leases))
 
 
 def reverse_dcf(r, market: Market, as_of) -> dict:
@@ -425,7 +429,7 @@ def reverse_dcf(r, market: Market, as_of) -> dict:
     if np.isfinite(gap):
         out["valuation_check"] = "pass" if gap > 0 else "fail"
     elif not np.isfinite(getattr(r, "cur_fcf", np.nan)):
-        out["valuation_note"] = ("no operating cash flow in the filings" if not np.isfinite(getattr(r, "cur_cfo", np.nan))
+        out["valuation_note"] = ("no operating cash flow in the accounts" if not np.isfinite(getattr(r, "cur_cfo", np.nan))
                                  else "no capital spending line for free cash flow")
     elif not (np.isfinite(flow) and flow > 0):
         out["valuation_note"] = "free cash flow not positive"

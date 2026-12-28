@@ -22,8 +22,8 @@ import time
 import pandas as pd
 
 from . import backtest as bt
-from . import pipeline, report, small
-from .screen import build_accounts, company_table, screen
+from . import pipeline, report, small, yahoo
+from .screen import build_accounts, company_table
 
 
 def _log(msg: str) -> None:
@@ -45,10 +45,10 @@ def cmd_run(args) -> int:
     inputs = source.load_sample(data) if args.sample else source.load_cache(pathlib.Path(args.cache), data)
     _log(f"Inputs read: holdings of {inputs.as_of:%Y-%m-%d}, {len(inputs.lines):,} fund lines")
     table = company_table(inputs.lines, inputs.links)
-    accounts = build_accounts(inputs.sec, inputs.esef, small_caps=args.universe == "small")
+    accounts = build_accounts(inputs.sec, inputs.esef)
     _log(f"Accounts for {len(accounts):,} companies ({time.time() - t0:.0f}s)")
     betas = pipeline.betas_for(table, inputs, inputs.as_of)
-    result = screen(table, accounts, pipeline.market_for(inputs, betas), inputs.as_of)
+    result = yahoo.screen_with(table, accounts, pipeline.market_for(inputs, betas), inputs.as_of, inputs.yahoo)
     _log(f"Screen: {int((result['excluded'] == '').sum())} scored, {int(result['pick'].sum())} picks ({time.time() - t0:.0f}s)")
     test = None
     out = pathlib.Path(args.out or ("output/small" if args.universe == "small" else "output"))

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 
 import pandas as pd
@@ -44,7 +45,9 @@ class Item:
               a split (see partial)
     combine   "sum": each concept is a separate line and the item is their sum;
               "max": the item is the largest of them
-    small_caps  read for the small cap screen only
+    local     a regex on the names companies give a line in their own language,
+              read next to the standard concepts
+    yahoo     the names in Yahoo Finance's yearly accounts (yahoo.py)
     """
     name: str
     kind: str
@@ -58,15 +61,38 @@ class Item:
     partial: tuple[str, ...] = ()
     lines: tuple[str, ...] = ()
     combine: str = ""
-    small_caps: bool = False
+    local: str = ""
+    yahoo: tuple[str, ...] = ()
 
 
 def _own_debt(side: str) -> str:
     """The names companies make up for a borrowing line on one side of the
     balance sheet, such as LongTermBorrowingsAndNonCurrentLeaseLiabilities."""
-    return (r"^(?i:(?!\w*(?:noninterest|receivable|derivative|warehoused|loansto|leaseliabilitiesto|acquired|deposits|debtor|"
-            r"prepaid|accruedexpenses))(?=\w*(?:borrowing|interestbearing|debt|loan|bond|debenture|creditinstitution|financing))"
-            rf"(?:total|other)?(?:interestbearing)?(?:{side})\w*)$")
+    return (r"^(?i:(?:[a-z]+_)?(?![\w-]*(?:noninterest|receivable|derivative|warehoused|loansto|leaseliabilitiesto|acquired|"
+            r"deposits|debtor|prepaid|accruedexpenses|other(?:(?:non-?)?current)?debts|investment|consumerloans))"
+            r"(?=[\w-]*(?:borrowing|interestbearing|debt|loan|bond|debenture|creditinstitution|financing))"
+            rf"(?:total|other|mediumand)?(?:interestbearing)?(?:{side})[\w-]*)$")
+
+
+LONG_TERM = "langfristig|longterme|noncourant|largoplazo|nocorriente|naocorrente|noncorrent"
+SHORT_TERM = "kortfristig|courtterme|courant|cortoplazo|corriente|corrent"
+
+
+def _local_debt(short: bool) -> str:
+    """The same for names in Swedish, French, Spanish, Portuguese and Italian,
+    without their accents: LangfristigaRantebarandeSkulder at Ratos,
+    EmprestimosComRecursoCorrente at Mota-Engil. A name that doesn't say
+    which side it is on is the long-term one."""
+    long_term, short_term = rf"[\w-]*(?:{LONG_TERM})", rf"[\w-]*(?:{SHORT_TERM})"
+    side = f"(?={short_term})(?!{long_term})" if short else f"(?:(?={long_term})|(?!{short_term}))"
+    return (rf"^(?i:(?![\w-]*(?:summa|total|icke|ej|fordring|vardepapper|vaerdepapper|varav|deposito|dirittiduso|leasing|dicui|"
+            rf"conversione))(?=[\w-]*(?:rantebar|raentebaer|fristigalan|lanlangfristig|lankortfristig|emprunts|dettesfinanci|obligacionesy|"
+            rf"deudasconentidades|pasivosfinancieros|emprestimos|debiti(?:epassivita)?finanziari|obbligazionari)){side}[\w-]*)$")
+
+
+def _own_financial(side: str) -> str:
+    """The same for financial liabilities."""
+    return rf"^(?i:(?![\w-]*(?:noninterest|lease))(?:{side})financialliabilities[\w-]*)$"
 
 
 ITEMS = (
@@ -74,44 +100,58 @@ ITEMS = (
          us_gaap=("Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
                   "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet", "SalesRevenueGoodsNet",
                   "RevenuesNetOfInterestExpense"),
-         ifrs=("Revenue", "RevenueFromContractsWithCustomers", "RevenueFromSaleOfGoods")),
+         ifrs=("Revenue", "RevenueFromContractsWithCustomers", "RevenueFromSaleOfGoods"),
+         yahoo=("TotalRevenue", "OperatingRevenue")),
     Item("cost_of_revenue", "duration",
          us_gaap=("CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold", "CostOfServices"),
-         ifrs=("CostOfSales",), positive=True),
-    Item("gross_profit", "duration", us_gaap=("GrossProfit",), ifrs=("GrossProfit",)),
+         ifrs=("CostOfSales",), positive=True, yahoo=("CostOfRevenue",)),
+    Item("gross_profit", "duration", us_gaap=("GrossProfit",), ifrs=("GrossProfit",), yahoo=("GrossProfit",)),
     Item("sga", "duration",
          us_gaap=("SellingGeneralAndAdministrativeExpense",),
-         ifrs=("SellingGeneralAndAdministrativeExpense",), positive=True),
-    Item("selling", "duration", us_gaap=("SellingAndMarketingExpense",), ifrs=("DistributionCosts", "SellingExpense"), positive=True),
-    Item("admin", "duration", us_gaap=("GeneralAndAdministrativeExpense",), ifrs=("AdministrativeExpense",), positive=True),
+         ifrs=("SellingGeneralAndAdministrativeExpense",), positive=True, yahoo=("SellingGeneralAndAdministration",)),
+    Item("selling", "duration", us_gaap=("SellingAndMarketingExpense",), ifrs=("DistributionCosts", "SellingExpense"), positive=True,
+         yahoo=("SellingAndMarketingExpense",)),
+    Item("admin", "duration", us_gaap=("GeneralAndAdministrativeExpense",), ifrs=("AdministrativeExpense",), positive=True,
+         yahoo=("GeneralAndAdministrativeExpense",)),
     Item("operating_income", "duration",
-         us_gaap=("OperatingIncomeLoss",), ifrs=("ProfitLossFromOperatingActivities",)),
+         us_gaap=("OperatingIncomeLoss",), ifrs=("ProfitLossFromOperatingActivities",),
+         yahoo=("TotalOperatingIncomeAsReported",)),
     Item("pretax_income", "duration",
          us_gaap=("IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
                   "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"),
-         ifrs=("ProfitLossBeforeTax",)),
+         ifrs=("ProfitLossBeforeTax",), yahoo=("PretaxIncome",)),
     Item("income_tax", "duration",
-         us_gaap=("IncomeTaxExpenseBenefit",), ifrs=("IncomeTaxExpenseContinuingOperations",)),
+         us_gaap=("IncomeTaxExpenseBenefit",), ifrs=("IncomeTaxExpenseContinuingOperations",), yahoo=("TaxProvision",)),
     Item("net_income", "duration",
          us_gaap=("NetIncomeLoss", "NetIncomeLossAvailableToCommonStockholdersBasic", "ProfitLoss"),
-         ifrs=("ProfitLossAttributableToOwnersOfParent", "ProfitLoss")),
+         ifrs=("ProfitLossAttributableToOwnersOfParent", "ProfitLoss"), yahoo=("NetIncome", "NetIncomeCommonStockholders")),
     Item("interest_expense", "duration",
          us_gaap=("InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt"),
-         ifrs=("InterestExpense", "FinanceCosts"), positive=True),
+         ifrs=("InterestExpense", "FinanceCosts"), positive=True, yahoo=("InterestExpense",)),
+    # The next two only say whether a company has debt (screen.debt_in_doubt). Some give them once a year.
+    Item("interest_paid", "duration",
+         us_gaap=("InterestPaidNet", "InterestPaid"),
+         ifrs=("InterestPaidClassifiedAsOperatingActivities", "InterestPaidClassifiedAsFinancingActivities"), positive=True,
+         yahoo=("InterestPaidSupplementalData", "InterestPaidCFO", "InterestPaidCFF")),
+    Item("interest_net", "duration",    # income less expense, so a cost is negative
+         us_gaap=("InterestIncomeExpenseNet", "InterestIncomeExpenseNonoperatingNet")),
     Item("depreciation", "duration",
          us_gaap=("DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
                   "DepreciationAmortizationAndAccretionNet", "Depreciation"),
          ifrs=("DepreciationAndAmortisationExpense", "AdjustmentsForDepreciationAndAmortisationExpense",
                "DepreciationAmortisationAndImpairmentLossReversalOfImpairmentLossRecognisedInProfitOrLoss",
                "AdjustmentsForDepreciationAmortisationAndImpairmentLossReversalOfImpairmentLossRecognisedInProfitOrLoss"),
-         positive=True),
+         positive=True, yahoo=("DepreciationAmortizationDepletion", "DepreciationAndAmortization", "ReconciledDepreciation")),
     Item("eps_basic", "duration", us_gaap=("EarningsPerShareBasic", "EarningsPerShareBasicAndDiluted"),
-         ifrs=("BasicEarningsLossPerShare", "BasicEarningsLossPerShareFromContinuingOperations"), per_share=True),
+         ifrs=("BasicEarningsLossPerShare", "BasicEarningsLossPerShareFromContinuingOperations"), per_share=True,
+         yahoo=("BasicEPS",)),
     Item("shares_weighted", "duration",
-         us_gaap=("WeightedAverageNumberOfSharesOutstandingBasic",), ifrs=("WeightedAverageShares",), shares=True),
+         us_gaap=("WeightedAverageNumberOfSharesOutstandingBasic",), ifrs=("WeightedAverageShares",), shares=True,
+         yahoo=("BasicAverageShares",)),
     Item("cfo", "duration",
          us_gaap=("NetCashProvidedByUsedInOperatingActivities", "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"),
-         ifrs=("CashFlowsFromUsedInOperatingActivities", "CashFlowsFromUsedInOperatingActivitiesContinuingOperations")),
+         ifrs=("CashFlowsFromUsedInOperatingActivities", "CashFlowsFromUsedInOperatingActivitiesContinuingOperations"),
+         yahoo=("OperatingCashFlow",)),
     Item("capex", "duration",
          us_gaap=("PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets"),
          ifrs=("PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
@@ -119,41 +159,47 @@ ITEMS = (
          positive=True, extension=r"^(PurchaseOfPropertyPlantAndEquipment\w*|\w*CapitalExpenditure\w*)$",
          partial=("PaymentsForCapitalImprovements", "PaymentsToAcquireOtherPropertyPlantAndEquipment",
                   "PaymentsToAcquireOtherProductiveAssets", "PaymentsToAcquireMachineryAndEquipment"),
-         lines=("PaymentsToAcquireOilAndGasPropertyAndEquipment", "PaymentsToAcquireOilAndGasProperty")),
+         lines=("PaymentsToAcquireOilAndGasPropertyAndEquipment", "PaymentsToAcquireOilAndGasProperty"),
+         yahoo=("CapitalExpenditure", "PurchaseOfPPE")),
     Item("capex_intangibles", "duration",
          us_gaap=("PaymentsToAcquireIntangibleAssets",),
          ifrs=("PurchaseOfIntangibleAssetsClassifiedAsInvestingActivities",), positive=True),
     Item("dividends_paid", "duration",
          us_gaap=("PaymentsOfDividendsCommonStock", "PaymentsOfDividends"),
-         ifrs=("DividendsPaidClassifiedAsFinancingActivities", "DividendsPaid"), positive=True),
-    Item("total_assets", "instant", us_gaap=("Assets",), ifrs=("Assets", "EquityAndLiabilities")),
-    Item("noncurrent_assets", "instant", us_gaap=("AssetsNoncurrent",), ifrs=("NoncurrentAssets",)),
-    Item("current_assets", "instant", us_gaap=("AssetsCurrent",), ifrs=("CurrentAssets",)),
-    Item("current_liabilities", "instant", us_gaap=("LiabilitiesCurrent",), ifrs=("CurrentLiabilities",)),
-    Item("total_liabilities", "instant", us_gaap=("Liabilities",), ifrs=("Liabilities",)),
+         ifrs=("DividendsPaidClassifiedAsFinancingActivities", "DividendsPaid"), positive=True, yahoo=("CashDividendsPaid",)),
+    Item("total_assets", "instant", us_gaap=("Assets",), ifrs=("Assets", "EquityAndLiabilities"), yahoo=("TotalAssets",)),
+    Item("noncurrent_assets", "instant", us_gaap=("AssetsNoncurrent",), ifrs=("NoncurrentAssets",),
+         yahoo=("TotalNonCurrentAssets",)),
+    Item("current_assets", "instant", us_gaap=("AssetsCurrent",), ifrs=("CurrentAssets",), yahoo=("CurrentAssets",)),
+    Item("current_liabilities", "instant", us_gaap=("LiabilitiesCurrent",), ifrs=("CurrentLiabilities",),
+         yahoo=("CurrentLiabilities",)),
+    Item("total_liabilities", "instant", us_gaap=("Liabilities",), ifrs=("Liabilities",),
+         yahoo=("TotalLiabilitiesNetMinorityInterest",)),
     Item("receivables", "instant",
          us_gaap=("AccountsReceivableNetCurrent", "ReceivablesNetCurrent"),
-         ifrs=("TradeAndOtherCurrentReceivables", "CurrentTradeReceivables", "TradeAndOtherReceivables")),
+         ifrs=("TradeAndOtherCurrentReceivables", "CurrentTradeReceivables", "TradeAndOtherReceivables"),
+         yahoo=("AccountsReceivable", "Receivables")),
     Item("ppe", "instant",
          us_gaap=("PropertyPlantAndEquipmentNet",
                   "PropertyPlantAndEquipmentAndFinanceLeaseRightOfUseAssetAfterAccumulatedDepreciationAndAmortization"),
-         ifrs=("PropertyPlantAndEquipment",)),
+         ifrs=("PropertyPlantAndEquipment",), yahoo=("NetPPE",)),
     Item("cash", "instant",
          us_gaap=("CashAndCashEquivalentsAtCarryingValue",
                   "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents", "Cash"),
-         ifrs=("CashAndCashEquivalents",)),
+         ifrs=("CashAndCashEquivalents",), yahoo=("CashAndCashEquivalents",)),
     Item("debt_total", "instant",
-         us_gaap=("DebtLongtermAndShorttermCombinedAmount", "LongTermDebt", "DebtInstrumentCarryingAmount"),
-         ifrs=("Borrowings",)),
+         us_gaap=("DebtLongtermAndShorttermCombinedAmount", "LongTermDebt", "DebtInstrumentCarryingAmount",
+                  "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities"),
+         ifrs=("Borrowings",), extension=r"^(?i:(?:total)?interestbearing(?:liabilities|debt))$", yahoo=("DebtWithoutLeases",)),
     Item("debt_noncurrent", "instant",
          us_gaap=("LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations"),
-         ifrs=("NoncurrentPortionOfNoncurrentBorrowings", "LongtermBorrowings", "NoncurrentBorrowings")),
+         ifrs=("LongtermBorrowings",), yahoo=("LongTermDebt",)),
     Item("debt_current", "instant",
          us_gaap=("DebtCurrent", "LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent"),
-         ifrs=("CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings", "CurrentPortionOfNoncurrentBorrowings",
-               "ShorttermBorrowings", "CurrentBorrowings")),
-    Item("short_borrowings", "instant", us_gaap=("ShortTermBorrowings", "CommercialPaper"), ifrs=()),
-    # Borrowings by type, which many small companies give instead of the lines above (fundamentals.small_cap_debt).
+         ifrs=("CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings", "CurrentPortionOfLongtermBorrowings"),
+         yahoo=("CurrentDebt",)),
+    Item("short_borrowings", "instant", us_gaap=("ShortTermBorrowings", "CommercialPaper"), ifrs=("ShorttermBorrowings",)),
+    # Borrowings by type, which many companies give instead of the lines above, or next to them (fundamentals.borrowings).
     Item("debt_types_noncurrent", "instant",
          us_gaap=("LongTermLineOfCredit", "LongTermNotesPayable", "SeniorLongTermNotes", "ConvertibleDebtNoncurrent",
                   "ConvertibleLongTermNotesPayable", "SecuredLongTermDebt", "UnsecuredLongTermDebt", "LongTermLoansPayable",
@@ -162,8 +208,9 @@ ITEMS = (
          ifrs=("NoncurrentPortionOfNoncurrentLoansReceived", "NoncurrentPortionOfNoncurrentBondsIssued",
                "NoncurrentPortionOfNoncurrentNotesAndDebenturesIssued", "NoncurrentPortionOfNoncurrentCommercialPapersIssued",
                "NoncurrentPortionOfNoncurrentSecuredBankLoansReceived",
-               "NoncurrentPortionOfNoncurrentUnsecuredBankLoansReceived", "NoncurrentPortionOfOtherNoncurrentBorrowings"),
-         extension=_own_debt("noncurrent|longterm"), combine="sum", small_caps=True),
+               "NoncurrentPortionOfNoncurrentUnsecuredBankLoansReceived", "NoncurrentPortionOfOtherNoncurrentBorrowings",
+               "NoncurrentDebtInstrumentsIssued", "NoncurrentFinancialLiabilitiesAtAmortisedCost"),
+         extension=_own_debt("non-?current|long-?term"), local=_local_debt(short=False), combine="sum"),
     Item("debt_types_current", "instant",
          us_gaap=("LinesOfCreditCurrent", "NotesPayableCurrent", "SeniorNotesCurrent", "ConvertibleDebtCurrent",
                   "ConvertibleNotesPayableCurrent", "SecuredDebtCurrent", "UnsecuredDebtCurrent", "LoansPayableCurrent",
@@ -176,56 +223,58 @@ ITEMS = (
                "CurrentCommercialPapersIssuedAndCurrentPortionOfNoncurrentCommercialPapersIssued",
                "CurrentSecuredBankLoansReceivedAndCurrentPortionOfNoncurrentSecuredBankLoansReceived",
                "CurrentUnsecuredBankLoansReceivedAndCurrentPortionOfNoncurrentUnsecuredBankLoansReceived",
-               "OtherCurrentBorrowingsAndCurrentPortionOfOtherNoncurrentBorrowings"),
-         extension=_own_debt("current|shortterm"), combine="sum", small_caps=True),
+               "OtherCurrentBorrowingsAndCurrentPortionOfOtherNoncurrentBorrowings",
+               "CurrentDebtInstrumentsIssued", "CurrentFinancialLiabilitiesAtAmortisedCost"),
+         extension=_own_debt("current|short-?term"), local=_local_debt(short=True), combine="sum"),
     Item("debt_types_total", "instant",
          us_gaap=("DebtAndCapitalLeaseObligations", "NotesAndLoansPayable", "NotesPayable", "SeniorNotes", "ConvertibleDebt",
                   "ConvertibleNotesPayable", "SecuredDebt", "UnsecuredDebt", "LoansPayable", "LineOfCredit",
                   "OtherLongTermDebt", "OtherNotesPayable", "OtherLoansPayable"),
-         combine="max", small_caps=True),
+         combine="max"),
     Item("financial_noncurrent", "instant",
-         ifrs=("NoncurrentFinancialLiabilities", "OtherNoncurrentFinancialLiabilities"), small_caps=True),
+         ifrs=("NoncurrentFinancialLiabilities", "OtherNoncurrentFinancialLiabilities"), extension=_own_financial("non-?current")),
     Item("financial_current", "instant",
-         ifrs=("CurrentFinancialLiabilities", "OtherCurrentFinancialLiabilities"), small_caps=True),
+         ifrs=("CurrentFinancialLiabilities", "OtherCurrentFinancialLiabilities"), extension=_own_financial("current")),
     Item("lease_liabilities", "instant",
          us_gaap=("FinanceLeaseLiability",),
-         ifrs=("LeaseLiabilities",)),
-    Item("lease_noncurrent", "instant", us_gaap=("FinanceLeaseLiabilityNoncurrent",), ifrs=("NoncurrentLeaseLiabilities",)),
-    Item("lease_current", "instant", us_gaap=("FinanceLeaseLiabilityCurrent",), ifrs=("CurrentLeaseLiabilities",)),
+         ifrs=("LeaseLiabilities",), yahoo=("CapitalLeaseObligations",)),
+    Item("lease_noncurrent", "instant", us_gaap=("FinanceLeaseLiabilityNoncurrent",), ifrs=("NoncurrentLeaseLiabilities",),
+         yahoo=("LongTermCapitalLeaseObligation",)),
+    Item("lease_current", "instant", us_gaap=("FinanceLeaseLiabilityCurrent",), ifrs=("CurrentLeaseLiabilities",),
+         yahoo=("CurrentCapitalLeaseObligation",)),
     Item("equity", "instant",
          us_gaap=("StockholdersEquity",),
-         ifrs=("EquityAttributableToOwnersOfParent", "Equity")),
-    Item("equity_total", "instant",     # with minority interest; many small companies give only this
-         us_gaap=("StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",), small_caps=True),
+         ifrs=("EquityAttributableToOwnersOfParent", "Equity"), yahoo=("StockholdersEquity", "CommonStockEquity")),
+    Item("equity_total", "instant",     # with minority interest; some companies give only this
+         us_gaap=("StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",)),
     Item("minority_interest", "instant",
-         us_gaap=("MinorityInterest",), ifrs=("NoncontrollingInterests",)),
+         us_gaap=("MinorityInterest",), ifrs=("NoncontrollingInterests",), yahoo=("MinorityInterest",)),
     Item("shares_outstanding", "instant",
          dei=("EntityCommonStockSharesOutstanding",),
          us_gaap=("CommonStockSharesOutstanding",),
-         ifrs=("NumberOfSharesOutstanding",), shares=True),
+         ifrs=("NumberOfSharesOutstanding",), shares=True, yahoo=("OrdinarySharesNumber",)),
 )
 
 FACT_COLUMNS = ["taxonomy", "concept", "unit", "start", "end", "value", "filed", "form", "accn"]
 
 
-def wanted_concepts(small_caps: bool = False) -> dict[str, set[str]]:
+def wanted_concepts() -> dict[str, set[str]]:
     """Every concept any line item uses, by taxonomy."""
     out: dict[str, set[str]] = {"us-gaap": set(), "ifrs-full": set(), "dei": set()}
     for item in ITEMS:
-        if item.small_caps and not small_caps:
-            continue
         out["us-gaap"].update(item.us_gaap + item.partial + item.lines)
         out["ifrs-full"].update(item.ifrs)
         out["dei"].update(item.dei)
     return out
 
 
-def own_concepts(small_caps: bool = False) -> re.Pattern:
-    """The names of companies' own concepts that a line item reads."""
-    return re.compile("|".join(f"(?:{i.extension})" for i in ITEMS if i.extension and (small_caps or not i.small_caps)))
+# The names of companies' own concepts that a line item reads.
+OWN_CONCEPTS = re.compile("|".join(f"(?:{x})" for i in ITEMS for x in (i.extension, i.local) if x))
 
 
-EXTENSION = own_concepts()
+def plain(name: str) -> str:
+    """A name without accents: DettesFinancièresCourantes becomes DettesFinancieresCourantes."""
+    return unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
 
 
 # ---------------------------------------------------------------------------
@@ -279,8 +328,7 @@ def parse_period(text: str) -> tuple[pd.Timestamp | None, pd.Timestamp]:
     return None, pd.Timestamp(text[:10]) - pd.Timedelta(days=1)
 
 
-def parse_xbrl_json(doc: dict | str, filed: str, accn: str = "", concepts: dict[str, set[str]] | None = None,
-                    own: re.Pattern = EXTENSION) -> pd.DataFrame:
+def parse_xbrl_json(doc: dict | str, filed: str, accn: str = "", concepts: dict[str, set[str]] | None = None) -> pd.DataFrame:
     """The facts of one ESEF or UKSEF report from its xBRL-JSON.
 
     Facts with any dimension beyond concept, entity, period, unit and
@@ -299,7 +347,7 @@ def parse_xbrl_json(doc: dict | str, filed: str, accn: str = "", concepts: dict[
         if set(dims) - PLAIN_DIMENSIONS or ":" not in qname:
             continue
         prefix, local = qname.split(":", 1)
-        if qname not in wanted and (prefix in standard or not own.match(local)):
+        if qname not in wanted and (prefix in standard or not OWN_CONCEPTS.match(plain(local))):
             continue
         try:
             value = float(fact["value"])

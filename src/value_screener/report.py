@@ -32,7 +32,7 @@ SMALL_CAPS = {
     "regions": (("US", "Russell 2000"), ("UK", "FTSE SmallCap"), ("Europe", "MSCI Europe Small Cap")),
     "holdings": "Fund holdings and prices",
     # Small caps' growth rates are spread wider.
-    "axis": {"low": -0.5, "high": 0.5, "fewest": 5, "count_edge": True},
+    "axis": {"low": -0.5, "high": 0.5, "fewest": 5},
 }
 
 
@@ -61,10 +61,10 @@ def money(x) -> str:
 
 SUFFIXES = {"INC", "CORP", "CORPORATION", "PLC", "CO", "LTD", "SA", "AG", "NV", "SE", "AB", "ASA", "SPA", "REIT",
             "ORD", "SHS", "CLASS", "CLA", "CL", "A", "B", "C", "N", "PAR", "PS", "SERIES", "HOLDINGS", "THE"}
-LOWER = {"OF", "AND", "THE", "DE", "DES", "DU", "LA", "LE", "DI", "DEL", "VAN", "VON", "FOR"}
+LOWER = {"OF", "AND", "THE", "DE", "DES", "DU", "LA", "LE", "DI", "DEI", "DEL", "UND", "VAN", "VON", "FOR"}
 # Short words that are ordinary words, not initials.
 WORDS = {"AIR", "OIL", "GAS", "CAR", "NEW", "ONE", "TWO", "ART", "BIO", "SUN", "SEA", "BAY", "RED", "WAY", "TOP",
-         "KEY", "WEB", "NET", "AGE", "LAB", "BOX", "SOL", "ON", "BIG", "LAND", "TEA", "ICE"}
+         "KEY", "WEB", "NET", "AGE", "LAB", "BOX", "SOL", "ON", "BIG", "LAND", "TEA", "ICE", "PAN", "THE"}
 
 
 def display_name(name: str) -> str:
@@ -85,7 +85,7 @@ def display_name(name: str) -> str:
         elif (len(core) <= 3 and core.isalpha() and core.upper() not in WORDS) or ("&" in core and len(core) <= 4):
             out.append(w.upper())
         else:
-            t = w[:1].upper() + w[1:].lower()
+            t = re.sub(r"-(\w)", lambda m: "-" + m.group(1).upper(), w[:1].upper() + w[1:].lower())
             out.append(re.sub(r"\((\w)\)", lambda m: "(" + m.group(1).upper() + ")", t))
     return " ".join(out)
 
@@ -93,7 +93,7 @@ def display_name(name: str) -> str:
 # More ordinary words, from the small caps' names.
 SMALL_CAP_WORDS = {"BAR", "BEL", "BIT", "BOW", "BY", "CAL", "CAT", "COM", "CUE", "DEL", "DEX", "DOT", "DR", "DRI", "EL",
                    "END", "ERA", "EVE", "FIX", "FOX", "HUB", "HUT", "IN", "JOE", "MAN", "MAR", "MET", "MID", "OAK", "OLD",
-                   "PAN", "PAR", "PER", "PET", "PRO", "REN", "RUN", "SIX", "SKY", "SON", "ST", "THE", "VAN", "VIA", "VOX"}
+                   "PAR", "PER", "PET", "PRO", "REN", "RUN", "SIX", "SKY", "SON", "ST", "VAN", "VIA", "VOX"}
 FORMS = {"INC": "Inc", "CORP": "Corp", "CO": "Co", "PLC": "plc", "LTD": "Ltd", "HOLDINGS": "Holdings", "SPA": "SpA",
          **{x: x for x in ("SA", "AG", "NV", "SE", "AB", "ASA")}}
 
@@ -142,12 +142,12 @@ def _ticks(lo: float, hi: float, n: int = 5) -> list[float]:
 
 
 def growth_chart(cand: pd.DataFrame, title: str, width: int = 640, height: int = 400,
-                 low: float = -0.3, high: float = 0.4, fewest: int = 1, count_edge: bool = False) -> str:
+                 low: float = -0.3, high: float = 0.4, fewest: int = 1) -> str:
     """Implied growth (y) against delivered revenue growth (x) for value
     candidates; points under the diagonal ask for less growth than the
-    company has delivered. Growth beyond `low` or `high` is drawn at the edge
-    (with `count_edge` the axis says for how many companies). No chart for
-    fewer than `fewest` companies."""
+    company has delivered. Growth beyond `low` or `high` is drawn at the
+    edge, and the axis says for how many companies. No chart for fewer than
+    `fewest` companies."""
     d = cand.dropna(subset=["implied_growth", "revenue_cagr"]).copy()
     if len(d) < fewest:
         return ""
@@ -156,8 +156,8 @@ def growth_chart(cand: pd.DataFrame, title: str, width: int = 640, height: int =
     hi = min(high, math.ceil(np.nanmax(vals) * 20) / 20 + 0.05)
     d["x"] = d["revenue_cagr"].clip(lo, hi)
     d["y"] = d["implied_growth"].clip(lo, hi)
-    beyond = int(((d["x"] != d["revenue_cagr"]) | (d["y"] != d["implied_growth"])).sum()) if count_edge else 0
-    edge = f" ({beyond} beyond {hi * 100:.0f}%, drawn at the edge)" if beyond else ""
+    beyond = int(((d["x"] != d["revenue_cagr"]) | (d["y"] != d["implied_growth"])).sum())
+    edge = f" ({beyond} beyond the scale, drawn at the edge)" if beyond else ""
     left, right, top, bottom = 56, 16, 36, 48
     pw, ph = width - left - right, height - top - bottom
     sx = lambda v: left + (v - lo) / (hi - lo) * pw  # noqa: E731
@@ -275,10 +275,15 @@ def bar_chart(values: dict[str, float], title: str, reference: float | None = No
 # Tables
 # ---------------------------------------------------------------------------
 
+def from_yahoo(screen: pd.DataFrame) -> pd.Series:
+    """The companies scored on Yahoo Finance's accounts."""
+    return (screen["source"] == "Yahoo") & (screen["excluded"] == "")
+
+
 def coverage_table(screen: pd.DataFrame) -> pd.DataFrame:
-    """Per index: companies, how many were scored, the share of index weight
-    scored, the picks, and each reason for leaving a company out (count and
-    share of index weight)."""
+    """Per index: companies, how many were scored and how many of those on
+    Yahoo's accounts, the share of index weight scored, the picks, and each
+    reason for leaving a company out (count and share of index weight)."""
     reasons = sorted(r for r in screen["excluded"].unique() if r)
     cols = {}
     for fund in funds_of(screen):
@@ -289,9 +294,10 @@ def coverage_table(screen: pd.DataFrame) -> pd.DataFrame:
                "Scored": f"{int((sel['excluded'] == '').sum()):,}",
                "Share of index weight scored": pct(float(w[sel["excluded"] == ""].sum() / total)) if total else "n/a",
                "Picks": f"{int(sel['pick'].sum())}"}
-        for reason in reasons:
-            g = sel[sel["excluded"] == reason]
-            col["Left out: " + reason] = f"{len(g)} ({g[f'weight_{fund.lower()}'].sum() / total * 100:.1f}%)" if len(g) else ""
+        groups = {"Scored on Yahoo Finance's accounts": sel[from_yahoo(sel)]} if from_yahoo(screen).any() else {}
+        groups.update({"Left out: " + reason: sel[sel["excluded"] == reason] for reason in reasons})
+        for label, g in groups.items():
+            col[label] = f"{len(g)} ({g[f'weight_{fund.lower()}'].sum() / total * 100:.1f}%)" if len(g) else ""
         cols[INDEX_NAME[fund]] = col
     out = pd.DataFrame(cols)
     out.index.name = ""
@@ -305,14 +311,15 @@ def _number(v) -> float | None:
 
 
 def coverage_numbers(screen: pd.DataFrame) -> dict:
-    """Per index: companies, scored, the share of index weight scored and
-    the picks (the numbers behind coverage_table, for summary.json)."""
+    """Per index: companies, scored, how many of those on Yahoo's accounts,
+    the share of index weight scored and the picks (the numbers behind
+    coverage_table, for summary.json)."""
     out = {}
     for fund in funds_of(screen):
         sel = screen[screen[f"in_{fund.lower()}"]]
         w = sel[f"weight_{fund.lower()}"]
         scored = sel["excluded"] == ""
-        out[INDEX_NAME[fund]] = {"companies": int(len(sel)), "scored": int(scored.sum()),
+        out[INDEX_NAME[fund]] = {"companies": int(len(sel)), "scored": int(scored.sum()), "from_yahoo": int(from_yahoo(sel).sum()),
                                  "weight_scored": _number(w[scored].sum() / w.sum()) if w.sum() else None,
                                  "picks": int(sel["pick"].sum())}
     return out
@@ -340,6 +347,15 @@ def region_numbers(screen: pd.DataFrame, region: str, largest: int = 3) -> dict:
     }
 
 
+YAHOO_NOTE = ("<p>* Accounts from Yahoo Finance. This company's own filings can't be read by a program, are out of date "
+              "or don't show all of its debt.</p>")
+
+
+def marked_name(r) -> str:
+    """The name for a table, with an asterisk for a company read from Yahoo."""
+    return esc(shown_name(r)) + ("*" if r.source == "Yahoo" else "")
+
+
 def picks_html(sel: pd.DataFrame) -> str:
     if sel.empty:
         return "<p>No company passes all three checks today.</p>"
@@ -353,20 +369,20 @@ def picks_html(sel: pd.DataFrame) -> str:
         else:
             implied, delivered = pct(r.implied_growth), pct(r.revenue_cagr)
         body.append(
-            f"<tr><td>{esc(r.tickers)}</td><td>{esc(shown_name(r))}</td><td>{esc(r.sector)}</td><td>{esc(r.country)}</td>"
+            f"<tr><td>{esc(r.tickers)}</td><td>{marked_name(r)}</td><td>{esc(r.sector)}</td><td>{esc(r.country)}</td>"
             f"<td class=n>{money(r.market_cap_usd)}</td><td class=n>{num(r.value_score)}</td>"
             f"<td class=n>{pct(r.earnings_yield)}</td><td class=n>{pct(r.ebit_yield)}</td><td class=n>{pct(r.book_yield, 0)}</td>"
             f"<td class=n>{pct(r.fcf_yield)}</td><td class=n>{int(r.f_score)} of {int(r.f_signals)}</td>"
             f"<td class=n>{num(r.m_score)}</td><td class=n>{implied}</td><td class=n>{delivered}</td></tr>")
-    return f"<table>{head}{''.join(body)}</table>"
+    return f"<table>{head}{''.join(body)}</table>" + (YAHOO_NOTE if from_yahoo(sel).any() else "")
 
 
 def unchecked_html(sel: pd.DataFrame) -> str:
     head = "<tr><th>Ticker</th><th>Company</th><th>Sector</th><th>Country</th><th>Value score</th><th>Why the growth check can't run</th></tr>"
-    body = [f"<tr><td>{esc(r.tickers)}</td><td>{esc(shown_name(r))}</td><td>{esc(r.sector)}</td><td>{esc(r.country)}</td>"
+    body = [f"<tr><td>{esc(r.tickers)}</td><td>{marked_name(r)}</td><td>{esc(r.sector)}</td><td>{esc(r.country)}</td>"
             f"<td class=n>{num(r.value_score)}</td><td>{esc(r.valuation_note)}</td></tr>"
             for r in sel.sort_values("value_score", ascending=False).itertuples(index=False)]
-    return f"<table>{head}{''.join(body)}</table>"
+    return f"<table>{head}{''.join(body)}</table>" + (YAHOO_NOTE if from_yahoo(sel).any() else "")
 
 
 def frame_html(frame: pd.DataFrame, formats: dict | None = None) -> str:
@@ -426,13 +442,14 @@ def build(screen: pd.DataFrame, freshness: dict, backtest: dict | None, out: pat
     picks.to_csv(out / "picks.csv", index=False)
     cov.to_csv(out / "coverage.csv", index=False)
 
-    scored = int((screen["excluded"] == "").sum())
+    scored, others = int((screen["excluded"] == "").sum()), int(from_yahoo(screen).sum())
+    yahoo = f" For {others} European companies the accounts come from Yahoo Finance, because their own filings can't be used." if others else ""
     sections = []
     sections.append(
         f"<p>Every weekday this screen reads {layout['reads']}, the companies' own filed "
         f"accounts and the day's prices. It ranks each stock's value yields against its sector, removes stocks whose "
         f"earnings look weak or doubtful, and checks what growth the price implies. Of {len(screen):,} companies, "
-        f"{scored:,} could be scored and {len(picks)} pass every check.</p>")
+        f"{scored:,} could be scored and {len(picks)} pass every check.{yahoo}</p>")
     if layout is SMALL_CAPS:
         sections.append(small_cap_notes(notes.get("investment_trusts")))
     for fund in funds:
@@ -454,9 +471,10 @@ def build(screen: pd.DataFrame, freshness: dict, backtest: dict | None, out: pat
     if backtest:
         sections.append(backtest_html(backtest))
     fresh = [(layout["holdings"], freshness.get("holdings")), ("SEC filings, latest", freshness.get("sec")),
-             ("ESEF reports, latest", freshness.get("esef")), ("Yahoo monthly returns, to", freshness.get("prices")),
-             ("Exchange rates", freshness.get("fx")), ("Damodaran implied ERP, month of", freshness.get("erp")),
-             ("Damodaran country risk update", freshness.get("country_risk"))]
+             ("ESEF reports, latest", freshness.get("esef")),
+             *([("Yahoo Finance accounts, last read", freshness["yahoo_accounts"])] if others and "yahoo_accounts" in freshness else []),
+             ("Yahoo monthly returns, to", freshness.get("prices")), ("Exchange rates", freshness.get("fx")),
+             ("Damodaran implied ERP, month of", freshness.get("erp")), ("Damodaran country risk update", freshness.get("country_risk"))]
     for ccy, d in (freshness.get("yields") or {}).items():
         fresh.append((f"10-year yield, {ccy}", d))
     rows = "".join(f"<tr><td>{esc(a)}</td><td>{esc(day(b)) if b else 'n/a'}</td></tr>" for a, b in fresh)
@@ -471,6 +489,7 @@ def build(screen: pd.DataFrame, freshness: dict, backtest: dict | None, out: pat
         "as_of": as_of.strftime("%Y-%m-%d"),
         "companies": int(len(screen)),
         "scored": scored,
+        "from_yahoo": others,
         "picks": {INDEX_NAME[f]: picks.loc[picks[f"in_{f.lower()}"], "tickers"].tolist() for f in funds},
         "coverage": coverage_numbers(screen),
         "regions": {region: region_numbers(screen, region) for region, _ in layout["regions"]},

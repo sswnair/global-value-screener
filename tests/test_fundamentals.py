@@ -56,19 +56,16 @@ def test_revenue_cagr_by_hand():
 
 
 def test_derive_fills_items_from_their_parts():
-    v = {k: np.nan for k in ("revenue", "gross_profit", "cost_of_revenue", "total_assets", "current_assets",
-                              "noncurrent_assets", "sga", "selling", "admin", "operating_income", "pretax_income",
-                              "interest_expense", "debt_total", "short_borrowings", "debt_current", "debt_noncurrent",
-                              "capex", "capex_intangibles", "cfo", "shares_weighted", "net_income", "eps_basic",
-                              "shares_outstanding")}
+    v = {i.name: np.nan for i in xbrl.ITEMS}
     v.update(gross_profit=40.0, cost_of_revenue=60.0, current_assets=30.0, noncurrent_assets=70.0, selling=5.0,
              admin=7.0, pretax_income=18.0, interest_expense=2.0, debt_noncurrent=50.0, short_borrowings=10.0,
-             capex=8.0, cfo=25.0, net_income=12.0, eps_basic=0.5)
+             capex=8.0, cfo=25.0, net_income=12.0, eps_basic=0.5, equity_total=45.0, minority_interest=4.0)
     src = {}
     derive(v, src)
     assert v["revenue"] == 100.0 and v["total_assets"] == 100.0 and v["sga"] == 12.0
     assert v["ebit"] == 20.0                     # pre-tax income + interest
-    assert v["debt"] == 60.0                     # non-current + short-term borrowings
+    assert v["debt"] == 60.0                     # long-term + short-term borrowings
+    assert v["equity"] == 41.0                   # 45 - 4
     assert v["fcf"] == 17.0                      # 25 - 8
     assert v["shares_weighted"] == 24.0          # 12 / 0.5
     assert v["shares_outstanding"] == 24.0
@@ -76,14 +73,10 @@ def test_derive_fills_items_from_their_parts():
 
 
 def test_capex_needs_the_property_line():
-    v = {"cfo": 25.0, "capex": np.nan, "capex_intangibles": 3.0}
-    base = {k: np.nan for k in ("revenue", "gross_profit", "cost_of_revenue", "total_assets", "current_assets",
-                                 "noncurrent_assets", "sga", "selling", "admin", "operating_income", "pretax_income",
-                                 "interest_expense", "debt_total", "short_borrowings", "debt_current",
-                                 "debt_noncurrent", "shares_weighted", "net_income", "eps_basic", "shares_outstanding")}
-    base.update(v)
-    derive(base, {})
-    assert np.isnan(base["fcf"])
+    v = {i.name: np.nan for i in xbrl.ITEMS}
+    v.update(cfo=25.0, capex_intangibles=3.0)
+    derive(v, {})
+    assert np.isnan(v["fcf"])
 
 
 def test_a_change_of_reporting_currency_is_never_mixed():

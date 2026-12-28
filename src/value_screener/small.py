@@ -31,6 +31,7 @@ The cache (data/cache/small by default)
     fx_daily.csv       daily exchange rates
 The SEC ticker file, the yields and Damodaran's workbooks are the large cap
 screen's (data/cache). They are fetched again only when they are a day old.
+Yahoo Finance's accounts (data/cache/accounts) are shared too.
 """
 
 from __future__ import annotations
@@ -49,9 +50,9 @@ from dataclasses import dataclass, replace
 import numpy as np
 import pandas as pd
 
-from . import panel, returns as rt, riskpremium, sources, universe, xbrl
-from .pipeline import (FRED, Inputs, _write, esef_lines, first_filings, fred_frame, fx_series, lines_from_holdings, symbol_for,
-                       yields_from_frame)
+from . import panel, returns as rt, riskpremium, sources, universe, xbrl, yahoo
+from .pipeline import (FRED, Inputs, _write, drop_old_accounts, esef_lines, first_filings, fred_frame, fx_series,
+                       lines_from_holdings, symbol_for, update_accounts, without_errors, yields_from_frame)
 from .screen import STALE_DAYS, Links, normalize_ticker
 
 YEARS = 5                # years of SEC facts kept: growth goes back three fiscal years
@@ -246,11 +247,10 @@ def update_sec(folder: pathlib.Path, data: pathlib.Path, ciks: set[int], today: 
     todo = sorted((ciks - have - set(state["no_facts"])) | (ciks & (changed | behind)))
     log(f"SEC company facts: {len(todo)} of {len(ciks):,} companies to fetch")
     cutoff, pace, parts, none = pd.Timestamp(today) - pd.DateOffset(years=YEARS), sources.Pace(0.125), [], set()
-    concepts = xbrl.wanted_concepts(small_caps=True)
 
     def fetch(cik):
         pace.wait()                     # the SEC allows up to ten requests a second
-        facts = xbrl.parse_companyfacts(sources.sec_companyfacts(cik), concepts)
+        facts = xbrl.parse_companyfacts(sources.sec_companyfacts(cik))
         facts = facts[facts["end"] >= cutoff]
         facts.insert(0, "cik", cik)
         return first_filings(facts)
@@ -379,27 +379,13 @@ def reports_wanted(index: list[list], leis: set[str], have: set[tuple[str, str]]
     return sorted(out)
 
 
-def without_debt(stored: pd.DataFrame, annual: set[tuple[str, str]]) -> set[tuple[str, str]]:
-    """Each company's latest annual report, when it shows no borrowings among
-    the lines the large cap screen reads."""
-    names = {c for i in xbrl.ITEMS if i.name in ("debt_total", "debt_noncurrent", "debt_current") for c in i.ifrs}
-    lines = stored[stored["concept"].isin(names)]
-    return set(dict(sorted(annual)).items()) - set(zip(lines["lei"], lines["report"]))
-
-
 def update_esef(cache: pathlib.Path, data: pathlib.Path, leis: set[str], today: dt.date, log=print, minutes: float = ESEF_MINUTES) -> None:
     stop, done, failed = time.monotonic() + minutes * 60, 0, set()
-    folder, panel_file = cache / "small" / "esef", data / "panel" / "esef_small_facts.tsv.gz"
+    folder = cache / "small" / "esef"
     folder.mkdir(parents=True, exist_ok=True)
     stored = read_esef(cache, data)
     annual = annual_reports(stored)
-    read_here = {tuple(p.stem.split("_", 1)) for p in folder.glob("*.tsv")}
-    if panel_file.exists():
-        mine = panel.read_esef(panel_file)
-        read_here |= set(zip(mine["lei"], mine["report"]))
-    # The large cap screen doesn't read borrowings by type, so a report of its that shows none is read again.
-    have = (set(zip(stored["lei"], stored["report"])) - without_debt(stored, annual)) | read_here
-    concepts, own = xbrl.wanted_concepts(small_caps=True), xbrl.own_concepts(small_caps=True)
+    have = set(zip(stored["lei"], stored["report"])) | {tuple(p.stem.split("_", 1)) for p in folder.glob("*.tsv")}
     index = []
     for year in range(today.year, today.year - 5, -1):      # the newest first
         if time.monotonic() > stop:
@@ -413,7 +399,7 @@ def update_esef(cache: pathlib.Path, data: pathlib.Path, leis: set[str], today: 
         _, lei, end, url, filed = job
         if time.monotonic() > stop:
             return None
-        facts = xbrl.parse_xbrl_json(sources.xbrl_json(url), filed, accn=end, concepts=concepts, own=own)
+        facts = xbrl.parse_xbrl_json(sources.xbrl_json(url), filed, accn=end)
         yearly = bool(annual_reports(facts.assign(lei=lei, report=end)))
         # An interim report leaves an empty file, so that it isn't fetched again.
         (folder / f"{lei}_{end}.tsv").write_text(esef_lines(facts, lei, end, filed) if yearly else "")
@@ -530,6 +516,7 @@ def download(cache: pathlib.Path, data: pathlib.Path, log=print, esef_minutes: f
     keeps its last copy; the error says which one it was."""
     folder, today = cache / "small", dt.date.today()
     folder.mkdir(parents=True, exist_ok=True)
+    drop_old_accounts(cache)
     errors, lock = [], threading.Lock()
 
     def say(message):
@@ -566,6 +553,7 @@ def download(cache: pathlib.Path, data: pathlib.Path, log=print, esef_minutes: f
     chain.join()
     members = read_members(folder, read_reference(data, folder))
     step("Yahoo prices", update_prices, folder, members.lines, members.as_of, say)
+    step("Yahoo accounts", lambda: update_accounts(cache, load_cache(cache, data), say))
     if errors:
         raise RuntimeError(f"these did not finish: {', '.join(errors)}")
 
@@ -598,7 +586,7 @@ def load_cache(cache: pathlib.Path, data: pathlib.Path) -> Inputs:
     erp = riskpremium.parse_erp_by_month((cache / "damodaran" / "ERPbymonth.xlsx").read_bytes())
     crp, _ = riskpremium.parse_country_risk((cache / "damodaran" / "country_risk.xlsx").read_bytes())
     links = read_links(cache, data, reference)
-    sec, esef = members_only(members.lines, links, read_sec(folder, data), read_esef(cache, data))
+    sec, esef = members_only(members.lines, links, read_sec(folder, data), without_errors(read_esef(cache, data), data))
     freshness = {
         "holdings": as_of.strftime("%Y-%m-%d"),
         "sec": pd.to_datetime(sec["filed"]).max().strftime("%Y-%m-%d"),
@@ -608,10 +596,11 @@ def load_cache(cache: pathlib.Path, data: pathlib.Path) -> Inputs:
         "yields": {c: s.index.max().strftime("%Y-%m-%d") for c, s in yields.items()},
         "erp": erp["month"].max().strftime("%Y-%m-%d"),
         "country_risk": json.loads((cache / "damodaran" / "country_risk.json").read_text())["updated"],
+        **yahoo.freshness(cache / "accounts"),
     }
     return Inputs(as_of=as_of, lines=members.lines, links=links, sec=sec, esef=esef, fx=fx, yields=yields,
                   monthly={c for c, (_, m) in FRED.items() if m}, erp=erp, crp=crp, returns=rets,
-                  freshness=freshness, notes={"investment_trusts": members.trusts})
+                  freshness=freshness, notes={"investment_trusts": members.trusts}, yahoo=yahoo.read(cache / "accounts"))
 
 
 # ---------------------------------------------------------------------------
@@ -631,7 +620,7 @@ def load_sample(data: pathlib.Path) -> Inputs:
     links = Links(ticker_cik=dict(zip(ciks["ticker"].map(normalize_ticker), ciks["cik"].astype(int))),
                   foreign_cik=dict(zip(foreign["isin"], foreign["cik"].astype(int))),
                   isin_lei={i: l for i, l in zip(isin_lei["isin"], isin_lei["lei"]) if l})
-    sec, esef = members_only(lines, links, read_sec(None, data), read_esef(None, data))
+    sec, esef = members_only(lines, links, read_sec(None, data), without_errors(read_esef(None, data), data))
     return Inputs(as_of=pd.Timestamp(meta["as_of"]), lines=lines, links=links, sec=sec, esef=esef,
                   fx=pd.read_csv(s / "fx.csv", index_col=0, parse_dates=True),
                   yields=yields_from_frame(pd.read_csv(s / "yields.csv")),
@@ -660,7 +649,8 @@ def save_sample(cache: pathlib.Path, data: pathlib.Path, inputs: Inputs) -> None
     used = {symbol_for(t, e, available) for t, e in zip(inputs.lines["ticker"], inputs.lines["exchange"])} - {None}
     used |= {sym for sym, _ in rt.MARKET.values()} & available
     inputs.returns[sorted(used)].round(6).to_csv(s / "returns.csv.gz", compression="gzip")
-    _write(s / "sources.json", json.dumps({"as_of": inputs.as_of.strftime("%Y-%m-%d"), "freshness": inputs.freshness,
+    freshness = {k: v for k, v in inputs.freshness.items() if k != "yahoo_accounts"}     # the sample has filings only
+    _write(s / "sources.json", json.dumps({"as_of": inputs.as_of.strftime("%Y-%m-%d"), "freshness": freshness,
                                            "notes": inputs.notes}, indent=2))
     # what the next download starts from
     folder, ref = cache / "small", read_reference(data, cache / "small")

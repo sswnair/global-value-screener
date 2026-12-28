@@ -13,8 +13,8 @@ import pandas as pd
 import pytest
 
 from value_screener import panel, pipeline, report, small, sources, universe, xbrl
-from value_screener.fundamentals import CompanyFacts, revenue_cagr, small_cap_debt
-from value_screener.screen import DEBT_NOTE, Links, Market, build_accounts, company_table, debt_in_doubt, screen
+from value_screener.fundamentals import revenue_cagr
+from value_screener.screen import DEBT_NOTE, Links, Market, build_accounts, company_table, screen
 
 FIX = pathlib.Path(__file__).parent / "fixtures"
 SAMPLE = pathlib.Path(__file__).parents[1] / "data" / "sample"
@@ -183,6 +183,27 @@ INDEX = [
     [RUBIS, "2024-12-31", "FR", "2025-04-28 15:04:10", "2025-04-29 15:25:42", f"/{RUBIS}/2024-12-31/ESEF/FR/0/rubis-2024-12-31-fr.json", 3, ""],
     [RUBIS, "2026-12-31", "FR", "2026-04-28 09:25:55", "2026-04-29 11:10:30", f"/{RUBIS}/2026-12-31/ESEF/FR/0/rubis-2025-12-31-1-fr.json", 0, ""],
 ]
+
+
+def test_accounts_stored_with_other_lines_are_read_again(tmp_path, monkeypatch):
+    stored = [tmp_path / "esef" / "A_2025-12-31.tsv", tmp_path / "small" / "esef" / "B_2025-12-31.tsv", tmp_path / "small" / "sec_facts.tsv.gz",
+              tmp_path / "small" / "sec_state.json"]
+    prices = tmp_path / "small" / "yahoo_202612.csv.gz"
+
+    def fill():
+        for path in (*stored, prices):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x")
+
+    fill()                              # a cache from before there was a note of the lines
+    pipeline.drop_old_accounts(tmp_path)
+    assert not any(path.exists() for path in stored) and prices.exists()
+    fill()
+    pipeline.drop_old_accounts(tmp_path)
+    assert all(path.exists() for path in stored)
+    monkeypatch.setattr(xbrl, "ITEMS", xbrl.ITEMS[:-1])
+    pipeline.drop_old_accounts(tmp_path)
+    assert not any(path.exists() for path in stored) and prices.exists()
 
 
 def test_two_reports_give_four_years():
@@ -370,7 +391,7 @@ def test_old_growth_does_not_count():
 
 # -- the screen --------------------------------------------------------------------
 
-GRIFOLS, SEB, LIFETIME = "959800HSSNXWRKBK4N60", "969500WP61NBK098AC47", 874396
+GRIFOLS = "959800HSSNXWRKBK4N60"
 CIKS = {"EAT": 703351, "RUSHA": 1012019, "RUSHB": 1012019, "IBOC": 315709, "HP": 46765}
 LEIS = {"GB00BYWVDP49": "2138006RXRQ8P8VKGV98", "GB0005630420": "213800DHCALLH8IRJV57",      # Sabre, Mears
         "GB0008711763": "213800TJGBW5VFHQEV54", "GB00BGLP8L22": "2138002W9Q21PF751R30",       # TT Electronics, IMI
@@ -388,7 +409,7 @@ def run(folder):
     their real filings and the funds' prices."""
     members = small.read_members(folder, reference(GB00BYWVDP49="SBRE.L", GB0005630420="MER.L", GB0008711763="TTG.L"))
     table = company_table(members.lines, Links(ticker_cik=CIKS, foreign_cik={"GB00BZ3CNK81": 1655891}, isin_lei=LEIS))
-    accounts = build_accounts(panel.read_sec(FIX / "sec_small_facts.tsv.gz"), esef_facts(), small_caps=True)
+    accounts = build_accounts(panel.read_sec(FIX / "sec_small_facts.tsv.gz"), esef_facts())
     fx = pd.read_csv(SAMPLE / "fx.csv", index_col=0, parse_dates=True)
     yields = pipeline.yields_from_frame(pd.read_csv(SAMPLE / "yields.csv"))
     market = Market(fx=fx, yields=yields, monthly={c for c in yields if c != "USD"},
@@ -430,15 +451,12 @@ def test_total_equity_less_minority_interest(run):
     # 2026, of which 95.654m belongs to minority shareholders.
     assert out.set_index("tickers").loc["HP", "cur_equity"] == pytest.approx(2_086.835e6)
     assert "cur_equity_total" not in out
-    # The large cap screen doesn't read that line.
-    concept = "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
-    assert concept not in xbrl.wanted_concepts()["us-gaap"] and concept in xbrl.wanted_concepts(small_caps=True)["us-gaap"]
 
 
 def test_interest_that_the_debt_does_not_explain(run):
     grifols = run[0].set_index("tickers").loc["GRF"]
-    # The stored lines of Grifols' 2025 report have finance costs of 625m
-    # euros and no borrowings, so its enterprise value is not known.
+    # These lines of Grifols' 2025 report have finance costs of 625m euros
+    # and no borrowings, so its enterprise value is not known.
     assert grifols["cur_interest_expense"] == 625e6 and np.isnan(grifols["cur_debt"])
     assert grifols["debt_note"] == grifols["valuation_note"] == DEBT_NOTE and not grifols["pick"]
     assert np.isnan(grifols["enterprise_value"]) and np.isnan(grifols["ebit_yield"]) and grifols["earnings_yield"] > 0
@@ -456,90 +474,10 @@ def test_companies_are_ranked_within_their_own_index(run):
         assert part.loc[part["earnings_yield"].idxmin(), "pct_earnings_yield"] == 0
 
 
-# -- debt --------------------------------------------------------------------------
-
-def test_borrowings_by_type():
-    sec = panel.read_sec(FIX / "sec_small_facts.tsv.gz")
-    lifetime = sec[sec["cik"] == LIFETIME].drop(columns="cik").reset_index(drop=True)
-    # Lifetime Brands, September 30, 2026: a credit line of 89.858m + a loan of
-    # 58.351m. The lines the large cap screen reads only say that none of it is due.
-    s = CompanyFacts(lifetime, quarterly=True, small_caps=True).snapshot("2026-12-24")
-    assert s.current["debt"] == s.current["debt_noncurrent"] == pytest.approx(148.209e6)
-    assert s.sources["debt_types_noncurrent"] == "LongTermLineOfCredit + LongTermLoansPayable"
-    assert CompanyFacts(lifetime, quarterly=True).snapshot("2026-12-24").current["debt"] == 0
-
-
-def test_borrowings_under_names_of_the_company_s_own():
-    esef = esef_facts()
-    seb = esef[esef["lei"] == SEB].drop(columns=["lei", "report"]).reset_index(drop=True)
-    # SEB, December 31, 2025: long-term borrowings and leases of 2,074.0m
-    # euros + current ones of 1,386.8m, each under a name SEB made up.
-    assert CompanyFacts(seb, quarterly=False, small_caps=True).snapshot("2026-12-24").current["debt"] == pytest.approx(3_460.8e6)
-    assert np.isnan(CompanyFacts(seb, quarterly=False).snapshot("2026-12-24").current["debt"])
-    own = xbrl.own_concepts(small_caps=True)
-    assert own.match("CurrentBorrowingsAndCurrentLeaseLiabilities") and own.match("InterestBearingLongTermLiabilities")
-    for other in ("NonCurrentLiabilitiesNonInterestBearing", "LongTermInterestBearingReceivables", "CurrentDebtWarehoused",
-                  "NoncurrentLeaseLiabilitiesToCreditInstitutions", "NonCurrentDerivativeFinancialLiabilitiesInterestRateSwaps"):
-        assert not own.match(other), other
-    assert not xbrl.EXTENSION.match("CurrentBorrowingsAndCurrentLeaseLiabilities")      # the large caps' names are as before
-
-
-def debt_of(current_name="LongTermDebtCurrent", **lines):
-    """The debt from the given lines, in millions; the other lines are missing."""
-    names = ("debt", "debt_total", "debt_noncurrent", "debt_current", "short_borrowings", "debt_types_noncurrent",
-             "debt_types_current", "debt_types_total", "financial_noncurrent", "financial_current")
-    v = {**dict.fromkeys(names, np.nan), **lines}
-    small_cap_debt(v, {"debt_current": current_name})
-    return v["debt"]
-
-
-def test_no_part_of_the_debt_is_missed_or_counted_twice():
-    # Six Flags gives its long-term debt (4,891.088) and its parts (3,450.153 + 1,440.935): the same number.
-    assert debt_of(debt=4_891.088, debt_total=4_891.088, debt_noncurrent=4_891.088, debt_current=15.038,
-                   debt_types_noncurrent=3_450.153 + 1_440.935) == pytest.approx(4_906.126)
-    # What Integra tags as its long-term debt (697.5) is less than its secured borrowings, 1,696.950 + 48.438.
-    assert debt_of(debt=697.5, debt_total=697.5, debt_types_noncurrent=1_696.95, debt_types_current=48.438) == pytest.approx(1_745.388)
-    # Dana: long-term 839 + the current part 26 + short-term borrowings 710.
-    assert debt_of(debt=865.0, debt_noncurrent=839.0, debt_current=26.0, short_borrowings=710.0) == pytest.approx(1_575.0)
-    # Goodyear's current debt of 1,339 has the short-term borrowings of 349 in it.
-    assert debt_of("DebtCurrent", debt=7_114.0, debt_total=6_765.0, debt_noncurrent=6_030.0, debt_current=1_339.0,
-                   short_borrowings=349.0) == pytest.approx(7_369.0)
-    # LGI Homes gives one total, its notes payable. Prosegur calls its debt financial liabilities.
-    assert debt_of(debt_types_total=1_544.466) == 1_544.466
-    assert debt_of(financial_noncurrent=1_429.023, financial_current=1_217.789) == pytest.approx(2_646.812)
-    assert np.isnan(debt_of())
-
-
-def test_when_debt_is_in_doubt():
-    # Millions, in the currency of the accounts, for the screen of December 24, 2026.
-    rows = pd.DataFrame([
-        ("Grifols", 6_799.9, 625.0, np.nan, np.nan, np.nan),
-        ("Helios Towers", 3_449.4, 163.7, 51.3, 39.9, 235.1),       # 163.7 / (45.6 + 235.1) = 58%
-        ("OptimizeRx", 150.1, 3.7, 13.4, 28.8, np.nan),             # 3.7 / 21.1 = 18%: it repaid half its loan
-        ("PageGroup", 720.9, 6.2, np.nan, np.nan, 132.3),           # 5% of its leases
-        ("Viscofan", 2_439.9, 9.9, np.nan, np.nan, 12.2),           # 0.4% of the market cap
-    ], columns=["name", "market_cap", "cur_interest_expense", "cur_debt", "pri_debt", "cur_lease_liabilities"])
-    assert debt_in_doubt(rows).tolist() == [True, True, False, False, False]
-
-
-def test_a_large_cap_report_without_debt_is_read_again(tmp_path, monkeypatch):
-    # Grifols and IMI are in the STOXX 600, so the large cap screen has their
-    # reports. Grifols' shows no borrowings among the lines that screen reads.
-    stored = esef_facts()
-    stored = stored[stored["lei"].isin([GRIFOLS, LEIS["GB00BGLP8L22"]])]
-    assert small.without_debt(stored, small.annual_reports(stored)) == {(GRIFOLS, "2025-12-31")}
-    text = (FIX / "esef_small_facts.tsv").read_text().splitlines()
-    (tmp_path / "panel").mkdir()
-    panel.write_esef(["\n".join(line for line in text if line[:20] in (GRIFOLS, LEIS["GB00BGLP8L22"]))],
-                     tmp_path / "panel" / "esef_facts.tsv.gz", "")
-    rows = [[lei, "2025-12-31", "", "2026-04-01", None, f"/{lei}", 0, ""] for lei in (GRIFOLS, LEIS["GB00BGLP8L22"])]
-    monkeypatch.setattr(sources, "filings_index", lambda year, folder=None: rows if year == 2025 else [])
-    asked = []
-    costs = {"concept": "ifrs-full:FinanceCosts", "entity": "x", "period": "2025-01-01T00:00:00/2026-01-01T00:00:00", "unit": "iso4217:EUR"}
-    monkeypatch.setattr(sources, "xbrl_json", lambda path: asked.append(path) or {"facts": {"1": {"value": "625000000", "dimensions": costs}}})
-    for _ in range(2):
-        small.update_esef(tmp_path, tmp_path, {GRIFOLS, LEIS["GB00BGLP8L22"]}, TODAY, log=lambda m: None)
-    assert asked == [f"/{GRIFOLS}"]
+def test_reports_on_the_wrong_scale_are_left_out():
+    # CVS Group tagged its 2026 revenue of 712.8m pounds as 7,128m, so that report is not used.
+    reports = pd.DataFrame({"lei": "213800J41XDQ2NX48O05", "report": ["2024-06-30", "2026-06-30"], "value": [647.3e6, 7_128e6]})
+    assert pipeline.without_errors(reports, SAMPLE.parent)["report"].tolist() == ["2024-06-30"]
 
 
 # -- the report ----------------------------------------------------------------------

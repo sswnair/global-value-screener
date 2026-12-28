@@ -24,10 +24,13 @@ Items worked out from others, used only when the reported one is missing:
 | gross profit | revenue - cost of revenue |
 | total assets | current + non-current assets |
 | SG&A | selling + administrative expenses |
+| equity | total equity - minority interest |
 | EBIT | operating income, else pre-tax income + interest expense |
-| debt | total borrowings, else non-current + current borrowings |
+| debt | the borrowing lines, see section 2 |
 | FCF | operating cash flow - capex on property, plant and equipment (plus intangibles when given) |
 | shares | cover-page count, else the latest balance sheet count within 15 months, else net income / basic EPS |
+
+Many US companies report total equity only, which includes minority interest. Helmerich & Payne on September 30, 2026: $2,182.489m - $95.654m = $2,086.835m.
 
 Free cash flow needs the property, plant and equipment line. Capex on intangibles alone would overstate it, so then FCF is missing. Apple's fiscal 2026: 145,097m of operating cash flow less 9,041m of capex is 136,056m.
 
@@ -37,7 +40,11 @@ Delivered growth is the three-year revenue CAGR to the latest fiscal year (two y
 
     CAGR = (R_end / R_end-3) ^ (1/3) - 1
 
-Apple: (478,834 / 383,285) ^ (1/3) - 1 = 7.70%.
+Apple: (478,834 / 383,285) ^ (1/3) - 1 = 7.70%. The latest of those years must have ended at most 380 days before the period end E. Some companies move to a revenue concept this project doesn't read, and growth that stops years ago says little about today.
+
+**Yahoo Finance's accounts.** When a European company's filings leave it out, or leave its debt in doubt (section 2), a live run takes all of its figures from Yahoo Finance, never a mix of the two. They are the last four or five fiscal years, in Yahoo's standard lines. Yahoo doesn't say when a report came out. A year counts as filed 120 days after it ends, which is about the four months a listed company may take in the EU and Switzerland, or on the day the download first finds it if that is sooner. Nestlé's 2025 counts from April 30, 2026. A year without net income, equity and total assets is not used.
+
+The share count is the one at the year end, without treasury shares. When it is not within a factor of five of the year's average it is in another class of share, and the average is used: Lindt's is in registered shares, each worth ten of the participation certificates the funds hold. Norwegian savings banks list equity certificates that own only part of the bank, so their count is net income / basic EPS, the number of certificates that would own all of it. For SpareBank 1 Nord-Norge in 2025 that is 3,421m kroner / 15.29 = 223.7m, against 100.4m certificates.
 
 ## 2. Price, market cap and enterprise value
 
@@ -49,6 +56,27 @@ Prices are the closing prices iShares reports with its holdings. Exchange rates 
     FX(A -> B) = (B per EUR) / (A per EUR)
 
 On a day with 1.07 dollars and 0.80 pounds per euro, a pound buys 1.07 / 0.80 = 1.3375 dollars. 100 shares at 20 pounds, reported in dollars at 1.25 dollars a pound, are a market cap of 2,500 dollars; with 600 of debt, 50 of minority interest and 150 of cash, EV is 3,000.
+
+**Debt.** A filing can give borrowings as one total, by due date, by type (a credit line, bank loans, bonds, convertible notes), or in several of these ways at once. Each type is a separate line, and so is a line under a name of the company's own, such as Telia's `LangfristigaLan`, Swedish for long-term loans.
+
+    long-term  = the larger of the reported line and the sum of the types
+    short-term = the larger of the reported lines (current part of long-term debt + short-term borrowings)
+                 and the sum of the types
+    debt       = the larger of long-term + short-term and the reported total
+
+- Six Flags on September 27, 2026: notes of $3,450.2m + other long-term debt of $1,440.9m = $4,891.1m, which is also its long-term debt line. The larger of the two counts it once.
+- Oracle on May 31, 2026 gives only types: long-term notes of $122,342m, which it tags under two names and which count once, and $7,199m due within a year. That makes $129,541m.
+- IBM's short-term borrowings of $8,655m on March 31, 2026 have the $7,554m of long-term debt due within a year in them, so its debt is $57,706m + $8,655m = $66,361m. The two lines are taken to overlap when they are within 2% of each other on at least a quarter of a company's balance sheets.
+- Caterpillar's quarterly balance sheets split every borrowing line between its two businesses, so its debt is the one in its last annual report: $30,696m + $5,514m = $36,210m.
+- Some companies give one total by type (LGI Homes: notes payable of $1,544.5m), and Italian and Spanish ones often call their debt financial liabilities (Prosegur: €1,429.0m + €1,217.8m = €2,646.8m). A company that shows debt on one side of the balance sheet only takes the financial liabilities of the other side. Schneider Electric: €15,021m of long-term borrowings + €2,859m of other current financial liabilities = €17,880m.
+- Lease liabilities stay out, because US GAAP keeps operating leases outside debt. A line of a company's own that puts leases together with borrowings counts in full. From Yahoo's total debt the leases are taken off.
+
+**When debt is in doubt.** Some debt is still tagged in a way this project can't read. A company's enterprise value is not known if
+
+    interest > 0.5% of its market cap, and
+    interest > 25% of (its average borrowings over the year + its lease liabilities)
+
+It then gets no EBIT yield and no growth check, so it can't be a pick. The second limit is 9% for a company that shows no borrowings, or only short-term ones, because the long-term ones are then probably missing. Interest is the expense, else the interest paid, else the net interest cost. Deere's balance sheet lines without a segment show only what is due within a year: $2,849m / (($15,102m + $13,796m) / 2 + $115m) = 20%. OptimizeRx passes, because it only repaid part of its loan: $3.7m / (($13.4m + $28.8m) / 2) = 18%.
 
 **The share count check.** A market cap from the filings, per point of index weight, is compared with the median of the fund:
 
@@ -182,9 +210,5 @@ The formulas are the same for the Russell 2000, the FTSE SmallCap and the MSCI E
 - **Regions.** Each index is a region of its own, so yields are ranked, and the worst tenth of accruals is found, within one index.
 - **Prices.** IWM's prices are in dollars and ESCE's in euros. State Street's workbook gives each holding's size and its value in pounds, so a FTSE SmallCap price is value / shares: 120,641.75 / 27,141 = £4.445 for Mears on December 24, 2026.
 - **The share count check** allows 0.4 to 6.0 in the US and 0.35 to 8.0 in the UK and Europe. More small companies have a founder or a parent with most of the shares, and index weights only count the shares that trade.
-- **Equity.** Many small US companies report total equity only, which includes minority interest. Then equity = total equity - minority interest. Helmerich & Payne on September 30, 2026: $2,182.489m - $95.654m = $2,086.835m.
-- **Debt.** Small companies often give their borrowings by type (a credit line, bank loans, bonds, convertible notes) and no total. Long-term debt is then the larger of the line the large cap screen reads and the sum of the types, and so is short-term debt. The types are separate lines: a company that gives both shows the same number twice. Six Flags on September 27, 2026: notes of $3,450.2m + other long-term debt of $1,440.9m = $4,891.1m, its long-term debt. Lifetime Brands, on September 30, 2026, only gives the types: a credit line of $89.858m + a loan of $58.351m = $148.209m. Some companies give one total by type (LGI Homes: notes payable of $1,544.5m), and Italian and Spanish ones often call their debt financial liabilities (Prosegur: €1,429.0m + €1,217.8m = €2,646.8m). A line of a company's own that puts leases together with borrowings counts in full.
-- **When debt is in doubt.** Some debt is still tagged in a way this project can't read. If a company's interest is more than 0.5% of its market cap and more than 25% of its average borrowings over the year plus its lease liabilities, its enterprise value is not known: it gets no EBIT yield and no growth check, so it can't be a pick. OptimizeRx passes, because it only repaid part of its loan: $3.7m / (($13.4m + $28.8m) / 2) = 18%.
-- **Delivered growth** must run to the last fiscal year before the latest quarter (at most 380 days before its end). Some companies move to a revenue concept this project doesn't read, and growth that stops years ago says little about today.
 - **Beta** is measured against the same funds as the large caps': CSPX in dollars for the Russell 2000, and EXSA in euros for the other two. Months in which a stock more than quadrupled are left out, because one of them would decide the whole beta. A few are share consolidations that Yahoo hasn't adjusted for (DIA's shows as +105,888% in February 2025), and the rest are jumps on company news. Months with an adjusted price of zero or less are left out too.
 - **History.** SEC facts go back five years, which covers three years of growth. For the rest of Europe the latest annual report gives two years of figures, and the one two years before it gives the two years before that. The check on capital spending concepts that are one line of the total uses those five years.

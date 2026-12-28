@@ -23,16 +23,14 @@ Derived items, each used only when the reported one is missing:
     revenue      = gross profit + cost of revenue
     gross profit = revenue - cost of revenue
     total assets = current + non-current assets
+    equity       = total equity - minority interest
     SG&A         = selling + administrative expenses
     EBIT         = operating income, else pre-tax income + interest expense
-    debt         = total borrowings, else non-current + current borrowings
+    debt         = total borrowings, or the sum of the borrowing lines when
+                   that is larger (see borrowings)
     FCF          = operating cash flow - capex (PP&E, plus intangibles when given)
     shares       = reported count, else the latest count in the 15 months
                    before E, else weighted average shares, else net income / EPS
-For the small caps only, because the large cap screen doesn't read the lines
-they need:
-    equity       = total equity - minority interest
-    debt         = also borrowings by type (see small_cap_debt)
 """
 
 from __future__ import annotations
@@ -43,11 +41,15 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from .xbrl import ITEMS, unit_currency
+from .xbrl import ITEMS, plain, unit_currency
 
 TOL = 10                      # days
 YEAR = 365                    # days
+FIFTEEN_MONTHS = 455          # days
 ANCHORS = ("net_income", "revenue", "cfo", "operating_income")
+ALL_DUE = ("DebtCurrent", "CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings")     # everything due within a year
+DEBT_LINES = ("debt_total", "debt_noncurrent", "debt_current", "short_borrowings", "debt_types_noncurrent",
+              "debt_types_current", "debt_types_total", "financial_noncurrent", "financial_current")
 EPOCH = np.datetime64("1970-01-01", "D")
 
 
@@ -127,9 +129,8 @@ class CompanyFacts:
     a company that changes the currency it reports in (Rentokil Initial went
     from pounds to dollars in 2025) is never mixed across the two."""
 
-    def __init__(self, facts: pd.DataFrame, quarterly: bool, small_caps: bool = False):
-        self.quarterly, self.small_caps = quarterly, small_caps
-        self.wanted = [item for item in ITEMS if small_caps or not item.small_caps]
+    def __init__(self, facts: pd.DataFrame, quarterly: bool):
+        self.quarterly = quarterly
         self.items: dict[str, ItemRows] = {}
         self.filing_days = np.array([], dtype="int64")
         self.filing_currency: list[str] = []
@@ -146,8 +147,9 @@ class CompanyFacts:
         facts = facts.assign(currency=cur.where(money | per_share))
         is_instant = facts["start"].isna().values
         pairs = list(zip(facts["taxonomy"], facts["concept"]))
-        for item in self.wanted:
-            names = [("dei", c) for c in item.dei] + [("us-gaap", c) for c in item.us_gaap] + [("ifrs-full", c) for c in item.ifrs]
+        for item in ITEMS:
+            names = ([("dei", c) for c in item.dei] + [("us-gaap", c) for c in item.us_gaap] + [("ifrs-full", c) for c in item.ifrs]
+                     + [("yahoo", c) for c in item.yahoo])
             if item.partial:
                 split = partial_lines(facts, item)
                 names += [("us-gaap", c) for c in item.partial if c not in split]
@@ -160,6 +162,12 @@ class CompanyFacts:
                 for p, m in zip(pairs, mask):
                     if m:
                         rank[p] = rank.get(p, len(rank)) if item.combine else len(names)
+            if item.local:
+                pattern = re.compile(item.local)
+                for i, (t, c) in enumerate(pairs):
+                    if t == "ext" and pattern.match(plain(c)):
+                        mask[i] = True
+                        rank.setdefault((t, c), len(rank))
             if item.shares:
                 mask &= shares
             elif item.per_share:
@@ -174,6 +182,7 @@ class CompanyFacts:
             if item.positive:
                 rows["value"] = rows["value"].abs()
             self.items[item.name] = ItemRows(rows, item.combine)
+        self.one_short_line = one_short_line(facts)
 
     # -- single numbers ------------------------------------------------------
 
@@ -217,16 +226,19 @@ class CompanyFacts:
         return float(r.value[idx][j]), str(r.concept[idx][j])
 
     def _combined(self, r: ItemRows, idx: np.ndarray, end: int) -> tuple[float, str | None]:
-        """The sum or the largest of the item's lines at the balance sheet date."""
+        """The sum or the largest of the item's lines at the balance sheet
+        date. The same amount under two names is one line: Oracle files its
+        long-term debt both as notes payable and as notes and loans."""
         near = idx[np.abs(r.end[idx] - end) <= TOL]
         if not len(near):
             return np.nan, None
         near = near[r.end[near] == r.end[near].max()]
-        value = np.maximum(r.value[near], 0.0)
+        lines: dict[float, str] = {}
+        for value, concept in zip(np.maximum(r.value[near], 0.0), r.concept[near]):
+            lines.setdefault(float(value), str(concept))
         if r.combine == "max":
-            j = int(np.argmax(value))
-            return float(value[j]), str(r.concept[near][j])
-        return float(value.sum()), " + ".join(str(c) for c, v in zip(r.concept[near], value) if v) or str(r.concept[near][0])
+            return max(lines), lines[max(lines)]
+        return sum(lines), " + ".join(c for v, c in lines.items() if v) or str(r.concept[near][0])
 
     def _shares(self, r: ItemRows, idx: np.ndarray, end: int, t: int) -> tuple[float, str | None]:
         """The cover-page count (dei) dated from E to t, else the balance
@@ -238,7 +250,33 @@ class CompanyFacts:
         if len(cover):
             j = cover[np.argmax(e[cover] * 10**6 + r.filed[idx][cover])]
             return float(r.value[idx][j]), "dei:" + str(r.concept[idx][j])
-        return self._instant(r, idx[tax != "dei"], end, lookback=455)
+        return self._instant(r, idx[tax != "dei"], end, lookback=FIFTEEN_MONTHS)
+
+    def _latest_year(self, r: ItemRows, idx: np.ndarray, end: int) -> tuple[float, str | None]:
+        """The last full year that ended in the 15 months before `end`."""
+        e, d = r.end[idx], r.days[idx]
+        hit = np.nonzero((d >= 350) & (d <= 380) & (e <= end + TOL) & (e >= end - FIFTEEN_MONTHS))[0]
+        if not len(hit):
+            return np.nan, None
+        j = hit[np.lexsort((r.rank[idx][hit], -e[hit]))[0]]
+        return float(r.value[idx][j]), str(r.concept[idx][j])
+
+    def _debt_day(self, known: dict, when: int) -> int:
+        """The balance sheet to read the borrowings from: the one at `when`,
+        or the last year end's for a company whose quarterly balance sheets
+        never have them. Caterpillar's split every borrowing line between
+        its two businesses, and only its annual report gives totals. One that
+        had a line in the quarters before has paid off its debt."""
+        lines = [self.items[n].end[known[n]] for n in DEBT_LINES if n in self.items]
+        ends = np.unique(np.concatenate(lines)) if lines else np.array([], dtype=int)
+        if not self.quarterly or np.any(np.abs(ends - when) <= TOL):
+            return when
+        before = ends[(ends < when) & (ends >= when - FIFTEEN_MONTHS)]
+        if not len(before):
+            return when
+        last = int(before[-1])
+        quarters_too = np.any((ends < last - TOL) & (ends > last - YEAR + 2 * TOL))
+        return when if quarters_too else last
 
     # -- the snapshot ----------------------------------------------------------
 
@@ -273,25 +311,27 @@ class CompanyFacts:
         empty = np.array([], dtype=int)
         for label, when in (("current", end), ("prior", end - YEAR)):
             values, sources = {}, {}
-            for item in self.wanted:
+            debt_day = self._debt_day(known, when)
+            for item in ITEMS:
                 r = self.items.get(item.name)
                 k = known.get(item.name, empty)
+                day = debt_day if item.name in DEBT_LINES else when
                 if r is None:
                     v, src = np.nan, None
                 elif item.name == "shares_outstanding":
                     v, src = self._shares(r, k, when, t if label == "current" else when + 120)
                 elif item.combine:
-                    v, src = self._combined(r, k, when)
+                    v, src = self._combined(r, k, day)
                 elif item.kind == "instant":
-                    v, src = self._instant(r, k, when)
+                    v, src = self._instant(r, k, day)
                 else:
                     v, src = self._flow(r, k, when)
+                    if src is None and item.name in ("interest_paid", "interest_net"):
+                        v, src = self._latest_year(r, k, when)
                 values[item.name] = v
                 if src:
                     sources[item.name] = src
-            derive(values, sources)
-            if self.small_caps:
-                small_cap_debt(values, sources)
+            derive(values, sources, self.one_short_line)
             setattr(snap, label, values)
             if label == "current":
                 snap.sources = sources
@@ -344,6 +384,23 @@ def partial_lines(facts: pd.DataFrame, item, tolerance: float = 0.005) -> set[st
     return split
 
 
+def one_short_line(facts: pd.DataFrame, tolerance: float = 0.02, share: float = 0.25) -> bool:
+    """Whether the company's short-term borrowings line has the current part
+    of its long-term debt in it. The two are then about the same number (at
+    most `tolerance` apart) on at least a quarter of the balance sheets that
+    show both, which two separate lines only are by chance.
+
+    IBM's short-term debt of $7,013m on September 30, 2026 includes $7,009m of
+    long-term debt due within a year. Home Depot's commercial paper of $5,609m
+    comes on top of the $3,945m that is due."""
+    rows = facts[(facts["taxonomy"] == "us-gaap") & facts["start"].isna() & (facts["value"] > 0)].sort_values("filed")
+    def line(*concepts):
+        return rows[rows["concept"].isin(concepts)].groupby("end")["value"].last()
+    short, current = line("ShortTermBorrowings"), line("LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent")
+    gap = (short / current - 1).dropna().abs()
+    return bool(len(gap)) and float((gap <= tolerance).mean()) >= share
+
+
 def filing_currencies(filed: np.ndarray, currency: np.ndarray) -> tuple[np.ndarray, list[str]]:
     """Each filing day (sorted) and the currency most of that day's amounts
     are in, ties going to the currency that comes first alphabetically."""
@@ -375,7 +432,7 @@ def _missing(v) -> bool:
     return v is None or not np.isfinite(v)
 
 
-def derive(v: dict, sources: dict) -> None:
+def derive(v: dict, sources: dict, one_short_line: bool = False) -> None:
     """Fill items that can be worked out from others (see the module notes)."""
     if _missing(v["revenue"]) and not _missing(v["gross_profit"]) and not _missing(v["cost_of_revenue"]):
         v["revenue"] = v["gross_profit"] + v["cost_of_revenue"]
@@ -402,20 +459,7 @@ def derive(v: dict, sources: dict) -> None:
         sources["ebit"] = "derived: pre-tax income + interest expense"
     else:
         v["ebit"] = np.nan
-    # Debt: a reported total, else its parts. Lease liabilities are left out
-    # on both sides of the Atlantic (US GAAP keeps operating leases outside debt).
-    if not _missing(v["debt_total"]):
-        v["debt"] = v["debt_total"]
-        sources["debt"] = sources.get("debt_total", "")
-        if sources.get("debt_total") == "LongTermDebt" and not _missing(v["short_borrowings"]):
-            v["debt"] += v["short_borrowings"]
-            sources["debt"] = "LongTermDebt + ShortTermBorrowings"
-    else:
-        current = v["debt_current"] if not _missing(v["debt_current"]) else v["short_borrowings"]
-        parts = [v["debt_noncurrent"], current]
-        v["debt"] = float(np.nansum(parts)) if not all(_missing(p) for p in parts) else np.nan
-        if not _missing(v["debt"]):
-            sources["debt"] = "derived: non-current + current borrowings"
+    borrowings(v, sources, one_short_line)
     # Capital expenditure needs the property, plant and equipment line;
     # intangibles alone would overstate free cash flow.
     capex = v["capex"]
@@ -431,24 +475,36 @@ def derive(v: dict, sources: dict) -> None:
         sources["shares_outstanding"] = sources.get("shares_weighted", "weighted average shares")
 
 
-def small_cap_debt(v: dict, sources: dict) -> None:
-    """A small cap's debt, which it often reports by type only: a credit
-    line, bank loans, bonds or convertible notes.
+def borrowings(v: dict, sources: dict, one_short_line: bool = False) -> None:
+    """The company's debt. A filing can give it as a total, as a long-term
+    and a short-term line, by type (a credit line, bank loans, bonds,
+    convertible notes), or in several of these ways at once.
 
-        long-term  = the larger of the reported figure and the sum of the types
-        short-term = the larger of the reported figures (the current part of
-                     long-term debt plus short-term borrowings) and the sum
-                     of the types
+        long-term  = the larger of the reported line and the sum of the types
+        short-term = the larger of the reported lines (the current part of
+                     long-term debt + short-term borrowings) and the sum of
+                     the types
         debt       = the larger of long-term + short-term and the reported total
+
+    The short-term lines are not added when one has the other in it. US GAAP
+    and IFRS both have a line for everything due within a year, and some US
+    companies' short-term borrowings have the current part of long-term debt
+    (`one_short_line`).
 
     A company with neither a total nor a long-term figure may give a total by
     type (notes payable, say); that counts when it is larger. One without any
     borrowing line takes its financial liabilities, which is what Italian and
-    Spanish companies call their debt. A company's own line that puts leases
-    together with borrowings counts in full. The long-term figure replaces
-    the one the Piotroski and Beneish scores read."""
-    types = {k: v.pop(k, np.nan) for k in ("debt_types_noncurrent", "debt_types_current", "debt_types_total",
-                                           "financial_noncurrent", "financial_current")}
+    Spanish companies call their debt. One that shows only long-term debt takes
+    the financial liabilities due within a year for the rest (Schneider
+    Electric's are its short-term debt), and one that shows only short-term
+    debt takes the non-current ones when they are larger than that.
+    A company's own line that puts leases together with borrowings counts in
+    full. Otherwise lease liabilities are left out on both sides of the
+    Atlantic, because US GAAP keeps operating leases outside debt. The
+    long-term figure replaces the reported one, which the Piotroski and
+    Beneish scores read."""
+    types = {k: v.pop(k) for k in ("debt_types_noncurrent", "debt_types_current", "debt_types_total",
+                                   "financial_noncurrent", "financial_current")}
 
     def largest(*xs):
         return max((x for x in xs if not _missing(x)), default=np.nan)
@@ -456,22 +512,37 @@ def small_cap_debt(v: dict, sources: dict) -> None:
     def total(*xs):
         return np.nan if all(_missing(x) for x in xs) else float(sum(x for x in xs if not _missing(x)))
 
-    current = v["debt_current"]
-    # DebtCurrent has the short-term borrowings already, and the same amount twice is one line with two names.
-    if sources.get("debt_current") != "DebtCurrent" and v["short_borrowings"] != current:
-        current = total(current, v["short_borrowings"])
-    long_term, short_term = largest(v["debt_noncurrent"], types["debt_types_noncurrent"]), largest(current, types["debt_types_current"])
-    debt = largest(v["debt"], total(long_term, short_term))
-    note = "long-term + short-term borrowings"
+    current, short = v["debt_current"], v["short_borrowings"]
+    same = abs(short - current) <= 0.02 * max(short, current)               # one line with two names
+    if sources.get("debt_current") in ALL_DUE:
+        due, apart = current, 0.0 if same else short
+    elif one_short_line or same:
+        due, apart = largest(current, short), short - current
+    else:
+        due, apart = total(current, short), short
+    reported, note = v["debt_total"], sources.get("debt_total", "")
+    if note == "LongTermDebt" and apart > 0:                                # this concept leaves them out
+        reported, note = reported + apart, "LongTermDebt + short-term borrowings"
+    due = largest(due, types["debt_types_current"])
+    long_term = largest(v["debt_noncurrent"], types["debt_types_noncurrent"])
+    if _missing(reported):
+        if _missing(long_term) and types["financial_noncurrent"] > due > 0:
+            long_term = types["financial_noncurrent"]
+        elif long_term > 0 and not due > 0 and types["financial_current"] > 0:
+            due = types["financial_current"]
+    parts = total(long_term, due)
+    debt = largest(reported, parts)
+    if _missing(reported) or parts > reported:
+        note = "derived: long-term + short-term borrowings"
     if not long_term > 0 and not v["debt_total"] > 0 and types["debt_types_total"] > (0.0 if _missing(debt) else debt):
         debt = long_term = types["debt_types_total"]
         note = sources.get("debt_types_total", "")
     if _missing(debt):
         long_term = types["financial_noncurrent"]
-        debt, note = total(long_term, types["financial_current"]), "financial liabilities"
-    if not _missing(debt) and debt != v["debt"]:
-        v["debt"], sources["debt"] = debt, note
-    v["debt_noncurrent"] = long_term
+        debt, note = total(long_term, types["financial_current"]), "derived: financial liabilities"
+    v["debt"], v["debt_noncurrent"] = debt, long_term
+    if not _missing(debt):
+        sources["debt"] = note
 
 
 def revenue_cagr(history: dict, end, years: int, max_age: int | None = None) -> float:

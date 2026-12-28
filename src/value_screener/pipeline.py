@@ -16,13 +16,17 @@ The cache (data/cache by default)
     yahoo_close.csv.gz            monthly closes (split-adjusted)
     yahoo_adjclose.csv.gz         monthly closes (split- and dividend-adjusted)
     fx_daily.csv                  daily EURxxx=X closes
+    accounts/SYMBOL.tsv           yearly accounts from Yahoo Finance, for European
+                                  companies whose filings can't be used (yahoo.py)
     fred/SERIES.csv               10-year yields
     damodaran/                    ERPbymonth.xlsx and the country risk workbook
+    lines.txt                     a code for the lines the stored accounts have
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import io
 import json
 import pathlib
@@ -32,8 +36,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from . import panel, returns as rt, riskpremium, sources, universe, xbrl
-from .screen import Links, Market, normalize_ticker
+from . import panel, returns as rt, riskpremium, sources, universe, xbrl, yahoo
+from .screen import Links, Market, build_accounts, company_table, normalize_ticker, screen
 
 FRED = {
     "USD": ("DGS10", False),
@@ -68,6 +72,7 @@ class Inputs:
     freshness: dict = field(default_factory=dict)
     history: pd.DataFrame | None = None
     notes: dict = field(default_factory=dict)     # figures only the small cap report gives
+    yahoo: pd.DataFrame | None = None             # Yahoo Finance's accounts (yahoo.py); the sample has none
 
 
 # ---------------------------------------------------------------------------
@@ -84,6 +89,14 @@ def read_reference(data: pathlib.Path, cache: pathlib.Path | None = None) -> tup
         new = pd.read_csv(extra, keep_default_na=False)
         isin_lei = pd.concat([isin_lei, new[~new["isin"].isin(isin_lei["isin"])]], ignore_index=True)
     return pd.read_csv(ref / "sec_foreign_filers.csv"), isin_lei
+
+
+def without_errors(esef: pd.DataFrame, data: pathlib.Path) -> pd.DataFrame:
+    """The annual reports without the ones in data/reference/esef_errors.csv,
+    whose figures are tagged on the wrong scale."""
+    wrong = pd.read_csv(data / "reference" / "esef_errors.csv")
+    reports = pd.MultiIndex.from_frame(esef[["lei", "report"]])
+    return esef[~reports.isin(list(zip(wrong["lei"], wrong["report"])))].reset_index(drop=True)
 
 
 def fred_frame(series: dict[str, pd.Series]) -> pd.DataFrame:
@@ -108,7 +121,6 @@ def lines_from_holdings(funds: dict) -> pd.DataFrame:
         out.insert(1, "date", h.as_of.strftime("%Y%m%d"))
         frames.append(out)
     return pd.concat(frames, ignore_index=True)
-
 
 
 def symbol_for(ticker, exchange, available) -> str | None:
@@ -183,7 +195,7 @@ def load_sample(data: pathlib.Path) -> Inputs:
     rets = pd.read_csv(s / "returns.csv.gz", index_col=0, parse_dates=True)
     return Inputs(as_of=pd.Timestamp(meta["as_of"]), lines=lines, links=links,
                   sec=panel.read_sec(data / "panel" / "sec_facts.tsv.gz"),
-                  esef=panel.read_esef(data / "panel" / "esef_facts.tsv.gz"),
+                  esef=without_errors(panel.read_esef(data / "panel" / "esef_facts.tsv.gz"), data),
                   fx=fx, yields=ylds, monthly={c for c, (_, m) in FRED.items() if m}, erp=erp, crp=crp,
                   returns=rets, freshness=meta["freshness"])
 
@@ -213,8 +225,8 @@ def save_sample(inputs: Inputs, data: pathlib.Path, table: pd.DataFrame) -> None
     fx_syms = [c for c in inputs.returns.columns if c.endswith("=X")]
     keep = sorted(needed) + fx_syms
     inputs.returns[keep].round(6).to_csv(s / "returns.csv.gz", compression="gzip")
-    (s / "sources.json").write_text(json.dumps({"as_of": inputs.as_of.strftime("%Y-%m-%d"),
-                                                "freshness": inputs.freshness}, indent=2))
+    freshness = {k: v for k, v in inputs.freshness.items() if k != "yahoo_accounts"}     # the sample has filings only
+    (s / "sources.json").write_text(json.dumps({"as_of": inputs.as_of.strftime("%Y-%m-%d"), "freshness": freshness}, indent=2))
 
 
 # ---------------------------------------------------------------------------
@@ -226,9 +238,22 @@ def _write(path: pathlib.Path, data: bytes | str) -> None:
     (path.write_bytes if isinstance(data, bytes) else path.write_text)(data)
 
 
+def drop_old_accounts(cache: pathlib.Path) -> None:
+    """Delete the accounts in the cache when the lines the screen reads have
+    changed since they were stored, so that the reports are read again."""
+    lines = hashlib.sha256(repr(xbrl.ITEMS).encode()).hexdigest()[:12]
+    path = cache / "lines.txt"
+    if not path.exists() or path.read_text() != lines:
+        small = cache / "small"
+        for old in [*(cache / "esef").glob("*.tsv"), *(small / "esef").glob("*.tsv"), small / "sec_facts.tsv.gz", small / "sec_state.json"]:
+            old.unlink(missing_ok=True)
+        _write(path, lines)
+
+
 def download(cache: pathlib.Path, data: pathlib.Path, history: bool = True, log=print) -> None:
     """Fetch everything a live run needs into `cache` (see the module notes)."""
     cache.mkdir(parents=True, exist_ok=True)
+    drop_old_accounts(cache)
     # iShares holdings today
     funds = {}
     for name, info in universe.FUNDS.items():
@@ -286,6 +311,17 @@ def download(cache: pathlib.Path, data: pathlib.Path, history: bool = True, log=
     _write(cache / "damodaran" / "country_risk.xlsx", wb)
     _write(cache / "damodaran" / "country_risk.json", json.dumps({"url": url, "updated": updated}))
     log(f"Damodaran: implied ERP by month and the country risk update of {updated}")
+    update_accounts(cache, load_cache(cache, data), log)
+
+
+def update_accounts(cache: pathlib.Path, inputs: Inputs, log=print) -> None:
+    """Yahoo Finance's accounts for the European companies that the screen
+    has to leave out when it only has their filings."""
+    region = inputs.lines["fund"].map(lambda f: universe.ALL_FUNDS[f]["region"])
+    table = company_table(inputs.lines[region != "US"], inputs.links)
+    accounts = build_accounts(inputs.sec, inputs.esef, set(table["key"]))
+    result = screen(table, accounts, market_for(inputs, pd.Series(dtype=float)), inputs.as_of)
+    yahoo.update(cache / "accounts", yahoo.symbols(yahoo.left_out(result), inputs.returns.columns), dt.date.today(), log)
 
 
 def fx_series(monthly: pd.Series, daily: pd.Series) -> pd.Series:
@@ -350,9 +386,13 @@ def update_history(cache: pathlib.Path, log=print, end: str | None = None) -> No
 def update_isin_lei(cache: pathlib.Path, data: pathlib.Path, lines: pd.DataFrame, log=print) -> None:
     """Look up at GLEIF the LEI of each European stock that is new to the
     funds since data/reference/isin_lei.csv was made, and keep the answers in
-    the cache (isin_lei_new.csv), so that index changes are followed."""
+    the cache (isin_lei_new.csv), so that index changes are followed. GLEIF's
+    ISIN map has no Finnish stocks. One that moves up from the small cap
+    funds has its LEI in small_caps.csv."""
     _, known = read_reference(data, cache)
     eu = lines[lines["fund"].isin(["ISF", "EXSA"]) & ~lines["isin"].isin(known["isin"])].drop_duplicates("isin")
+    path = data / "reference" / "small_caps.csv"
+    small = pd.read_csv(path, keep_default_na=False).set_index("isin") if path.exists() else pd.DataFrame()
     new = []
     for isin, name in zip(eu["isin"], eu["name"]):
         try:
@@ -361,6 +401,8 @@ def update_isin_lei(cache: pathlib.Path, data: pathlib.Path, lines: pd.DataFrame
             log(f"GLEIF {isin}: {exc}")
             continue
         lei, legal, country = hits[0] if hits else ("", "", "")
+        if not lei and isin in small.index:
+            lei, legal = small.loc[isin, ["lei", "legal_name"]]
         new.append({"isin": isin, "lei": lei, "legal_name": legal, "lei_country": country, "ishares_name": name})
     if not new:
         return
@@ -454,6 +496,7 @@ def load_cache(cache: pathlib.Path, data: pathlib.Path) -> Inputs:
         more = panel.read_esef_lines(buf)
         esef = pd.concat([esef, more], ignore_index=True).drop_duplicates(
             ["lei", "report", "taxonomy", "concept", "unit", "start", "end", "value"])
+    esef = without_errors(esef, data)
     adj = pd.read_csv(cache / "yahoo_adjclose.csv.gz", index_col=0, parse_dates=True)
     rets = rt.monthly_returns(adj, as_of)
     fx_daily = pd.read_csv(cache / "fx_daily.csv", index_col=0, parse_dates=True)
@@ -474,8 +517,9 @@ def load_cache(cache: pathlib.Path, data: pathlib.Path) -> Inputs:
         "yields": {c: s.index.max().strftime("%Y-%m-%d") for c, s in ylds.items()},
         "erp": erp["month"].max().strftime("%Y-%m-%d"),
         "country_risk": wb["updated"],
+        **yahoo.freshness(cache / "accounts"),
     }
     hist = read_history(cache) if (cache / "history.tsv.gz").exists() else None
     return Inputs(as_of=as_of, lines=lines, links=links, sec=sec, esef=esef, fx=fx, yields=ylds,
                   monthly={c for c, (_, m) in FRED.items() if m}, erp=erp, crp=crp, returns=rets,
-                  freshness=freshness, history=hist)
+                  freshness=freshness, history=hist, yahoo=yahoo.read(cache / "accounts"))
